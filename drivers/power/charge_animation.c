@@ -299,14 +299,8 @@ static void charge_show_bmp(const char *name)
 {
 	rockchip_show_bmp(name);
 }
-
-static void charge_show_logo(void)
-{
-	rockchip_show_logo();
-}
 #else
 static void charge_show_bmp(const char *name) {}
-static void charge_show_logo(void) {}
 #endif
 
 #ifdef CONFIG_LED
@@ -754,11 +748,13 @@ show_images:
 		}
 #endif
 
-                if (soc >= 98) {
-			printf("battery FULL, power off\n");
-			mdelay(20);
-			pmic_shutdown(pmic);
-                }
+		/*
+		 * Do NOT power off just because the battery is full: that fires
+		 * every loop iteration before the key handler below runs, so the
+		 * device shuts down before the user can long-press power to boot.
+		 * A full battery should simply stay in charge mode (showing the
+		 * full animation) and remain bootable.
+		 */
 
                 if (charging <= 0) {
 			printf("Charger disconnected, powering off.");
@@ -785,7 +781,21 @@ show_images:
 				priv->auto_screen_off_timeout = get_timer(0);
 		} else {
 			priv->auto_screen_off_timeout = 0;
-			system_suspend_enter(dev);
+			/*
+			 * Screen is off.  Do NOT deep-sleep (wfi) here: there is
+			 * no RTC wake and the charger-removal IRQ is not wired as
+			 * a wfi wakeup, so a wfi would never wake on cable unplug
+			 * and the device would hang asleep instead of powering
+			 * off.  Poll the charger directly and shut down the moment
+			 * the cable is pulled.  The power key is still sampled each
+			 * loop, so booting out of charge mode keeps working.
+			 */
+			if (fg_charger_get_chrg_online(dev) <= 0) {
+				printf("Charger removed, powering off.\n");
+				mdelay(20);
+				pmic_shutdown(pmic);
+			}
+			mdelay(300);
 		}
 
 		mdelay(5);
@@ -874,7 +884,12 @@ show_images:
 
 			/* Success exit charging */
 			printf("Exit charge animation...\n");
-			charge_show_logo();
+			/*
+			 * Don't draw the logo here: the post-loop charge_show_bmp(NULL)
+			 * blanks all panels and board_late_init's rockchip_show_logo()
+			 * then redraws both cleanly. Drawing it now only adds a
+			 * top-logo-flash before that blank (jittery on dual-screen).
+			 */
 			break;
 		} else {
 			/* Do nothing */
@@ -884,8 +899,7 @@ show_images:
 
 		/* Step5: Exit by ctrl+c */
 		if (ctrlc()) {
-			if (voltage >= pdata->screen_on_voltage)
-				charge_show_logo();
+			/* logo redrawn after the loop (see above) */
 			printf("Exit charge, due to ctrl+c\n");
 			break;
 		}
@@ -902,6 +916,18 @@ show_images:
 
 	printf("charging time total: %lu.%lus, soc=%d%%, vol=%dmv\n",
 	       sec, ms, soc, voltage);
+
+	/*
+	 * Exiting charge to boot: blank ALL displays so the boot logo
+	 * (rockchip_show_logo() in board_late_init, right after charge_display())
+	 * re-inits each panel from scratch. Otherwise a panel left enabled by the
+	 * charge UI (e.g. the RG DS "charge display" bottom screen) keeps its last
+	 * battery frame — rockchip_show_logo() does NOT refresh an already-enabled
+	 * display, so it would show a stale battery icon until the kernel clears
+	 * it. The displays are re-enabled by the logo before boot, so the kernel
+	 * hand-off is unaffected.
+	 */
+	charge_show_bmp(NULL);
 
 	return 0;
 }

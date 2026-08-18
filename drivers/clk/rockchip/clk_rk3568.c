@@ -1788,7 +1788,12 @@ static ulong rk3568_dclk_vop_set_clk(struct rk3568_clk_priv *priv,
 	sel = (con & DCLK0_VOP_SEL_MASK) >> DCLK0_VOP_SEL_SHIFT;
 
 	if (sel == DCLK_VOP_SEL_HPLL) {
-		div = 1;
+		/*
+		 * Use a divider so HPLL stays within its lockable VCO range.
+		 * Running HPLL directly at a low pixel clock (e.g. 25.6 MHz for
+		 * a DSI panel) leaves the PLL unlocked and the VOP never scans.
+		 */
+		div = DIV_ROUND_UP(RK3568_VOP_PLL_LIMIT_FREQ, rate);
 		rk_clrsetreg(&cru->clksel_con[conid],
 			     DCLK0_VOP_DIV_MASK | DCLK0_VOP_SEL_MASK,
 			     (DCLK_VOP_SEL_HPLL << DCLK0_VOP_SEL_SHIFT) |

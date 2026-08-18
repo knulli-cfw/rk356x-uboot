@@ -14,9 +14,11 @@
 #include <linux/ioport.h>
 #include <linux/iopoll.h>
 #include <linux/math64.h>
+#include <dbglog.h>
 
 #include "rockchip_phy.h"
 
+#define USEC_PER_SEC	1000000LL
 #define PSEC_PER_SEC	1000000000000LL
 
 #define UPDATE(x, h, l)	(((x) << (l)) & GENMASK((h), (l)))
@@ -80,12 +82,27 @@
 #define DATA_LANE_0_SKEW_PHASE_MASK		GENMASK(2, 0)
 #define DATA_LANE_0_SKEW_PHASE(x)		UPDATE(x, 2, 0)
 /* Analog Register Part: reg08 */
+#define PRE_EMPHASIS_ENABLE_MASK		BIT(7)
+#define PRE_EMPHASIS_ENABLE			BIT(7)
+#define PRE_EMPHASIS_DISABLE			0
+#define PLL_POST_DIV_ENABLE_MASK		BIT(5)
+#define PLL_POST_DIV_ENABLE			BIT(5)
+#define PLL_POST_DIV_DISABLE			0
+#define DATA_LANE_VOD_RANGE_SET_MASK		GENMASK(3, 0)
+#define DATA_LANE_VOD_RANGE_SET(x)		UPDATE(x, 3, 0)
 #define SAMPLE_CLOCK_DIRECTION_MASK		BIT(4)
 #define SAMPLE_CLOCK_DIRECTION_REVERSE		BIT(4)
 #define SAMPLE_CLOCK_DIRECTION_FORWARD		0
 #define LOWFRE_EN_MASK				BIT(5)
 #define PLL_OUTPUT_FREQUENCY_DIV_BY_1		0
 #define PLL_OUTPUT_FREQUENCY_DIV_BY_2		1
+/* Analog Register Part: reg0b */
+#define CLOCK_LANE_VOD_RANGE_SET_MASK	GENMASK(3, 0)
+#define CLOCK_LANE_VOD_RANGE_SET(x)	UPDATE(x, 3, 0)
+#define VOD_MIN_RANGE			0x1
+#define VOD_MID_RANGE			0x3
+#define VOD_BIG_RANGE			0x7
+#define VOD_MAX_RANGE			0xf
 /* Analog Register Part: reg1e */
 #define PLL_MODE_SEL_MASK			GENMASK(6, 5)
 #define PLL_MODE_SEL_LVDS_MODE			0
@@ -106,20 +123,22 @@
 #define T_LPX_CNT_MASK				GENMASK(5, 0)
 #define T_LPX_CNT(x)				UPDATE(x, 5, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg06 */
+#define T_HS_ZERO_CNT_HI_MASK			BIT(7)
+#define T_HS_ZERO_CNT_HI(x)			UPDATE(x, 7, 7)
 #define T_HS_PREPARE_CNT_MASK			GENMASK(6, 0)
 #define T_HS_PREPARE_CNT(x)			UPDATE(x, 6, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg07 */
-#define T_HS_ZERO_CNT_MASK			GENMASK(5, 0)
-#define T_HS_ZERO_CNT(x)			UPDATE(x, 5, 0)
+#define T_HS_ZERO_CNT_LO_MASK			GENMASK(5, 0)
+#define T_HS_ZERO_CNT_LO(x)			UPDATE(x, 5, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg08 */
 #define T_HS_TRAIL_CNT_MASK			GENMASK(6, 0)
 #define T_HS_TRAIL_CNT(x)			UPDATE(x, 6, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg09 */
-#define T_HS_EXIT_CNT_MASK			GENMASK(4, 0)
-#define T_HS_EXIT_CNT(x)			UPDATE(x, 4, 0)
+#define T_HS_EXIT_CNT_LO_MASK			GENMASK(4, 0)
+#define T_HS_EXIT_CNT_LO(x)			UPDATE(x, 4, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg0a */
-#define T_CLK_POST_CNT_MASK			GENMASK(3, 0)
-#define T_CLK_POST_CNT(x)			UPDATE(x, 3, 0)
+#define T_CLK_POST_CNT_LO_MASK			GENMASK(3, 0)
+#define T_CLK_POST_CNT_LO(x)			UPDATE(x, 3, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg0c */
 #define LPDT_TX_PPI_SYNC_MASK			BIT(2)
 #define LPDT_TX_PPI_SYNC_ENABLE			BIT(2)
@@ -133,9 +152,13 @@
 #define T_CLK_PRE_CNT_MASK			GENMASK(3, 0)
 #define T_CLK_PRE_CNT(x)			UPDATE(x, 3, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg10 */
+#define T_CLK_POST_HI_MASK			GENMASK(7, 6)
+#define T_CLK_POST_HI(x)			UPDATE(x, 7, 6)
 #define T_TA_GO_CNT_MASK			GENMASK(5, 0)
 #define T_TA_GO_CNT(x)				UPDATE(x, 5, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg11 */
+#define T_HS_EXIT_CNT_HI_MASK			BIT(6)
+#define T_HS_EXIT_CNT_HI(x)			UPDATE(x, 6, 6)
 #define T_TA_SURE_CNT_MASK			GENMASK(5, 0)
 #define T_TA_SURE_CNT(x)			UPDATE(x, 5, 0)
 /* Clock/Data0/Data1/Data2/Data3 Lane Register Part: reg12 */
@@ -154,6 +177,11 @@
 #define TTL_MODE_ENABLE				BIT(2)
 #define LVDS_MODE_ENABLE			BIT(1)
 #define MIPI_MODE_ENABLE			BIT(0)
+/* LVDS Register Part: reg04 */
+#define LVDS_VCOM_MASK				GENMASK(5, 4)
+#define LVDS_VCOM(x)				UPDATE(x, 5, 4)
+#define LVDS_VOD_MASK				GENMASK(7, 6)
+#define LVDS_VOD(x)				UPDATE(x, 7, 6)
 /* LVDS Register Part: reg0b */
 #define LVDS_LANE_EN_MASK			GENMASK(7, 3)
 #define LVDS_DATA_LANE0_EN			BIT(7)
@@ -172,6 +200,84 @@
 #define PHY_ENABLECLK			BIT(2)
 #define DSI_PHY_STATUS			0xb0
 #define PHY_LOCK			BIT(0)
+
+enum soc_type {
+	PX30_VIDEO_PHY,
+	PX30S_VIDEO_PHY,
+	RK3128_VIDEO_PHY,
+	RK3368_VIDEO_PHY,
+	RK3568_VIDEO_PHY,
+};
+
+enum phy_max_rate {
+	MAX_1GHZ,
+	MAX_2_5GHZ,
+};
+
+struct inno_video_mipi_dphy_timing {
+	unsigned int max_lane_mbps;
+	u8 lpx;
+	u8 hs_prepare;
+	u8 clk_lane_hs_zero;
+	u8 data_lane_hs_zero;
+	u8 hs_trail;
+};
+
+struct inno_video_mipi_dphy_info {
+	const struct inno_video_mipi_dphy_timing *inno_mipi_dphy_timing_table;
+	const unsigned int num_timings;
+	enum phy_max_rate phy_max_rate;
+};
+
+static const
+struct inno_video_mipi_dphy_timing inno_mipi_dphy_timing_table_max_1GHz[] = {
+	{ 110, 0x0, 0x20, 0x16, 0x02, 0x22},
+	{ 150, 0x0, 0x06, 0x16, 0x03, 0x45},
+	{ 200, 0x0, 0x18, 0x17, 0x04, 0x0b},
+	{ 250, 0x0, 0x05, 0x17, 0x05, 0x16},
+	{ 300, 0x0, 0x51, 0x18, 0x06, 0x2c},
+	{ 400, 0x0, 0x64, 0x19, 0x07, 0x33},
+	{ 500, 0x0, 0x20, 0x1b, 0x07, 0x4e},
+	{ 600, 0x0, 0x6a, 0x1d, 0x08, 0x3a},
+	{ 700, 0x0, 0x3e, 0x1e, 0x08, 0x6a},
+	{ 800, 0x0, 0x21, 0x1f, 0x09, 0x29},
+	{1000, 0x0, 0x09, 0x20, 0x09, 0x27},
+};
+
+static const
+struct inno_video_mipi_dphy_timing inno_mipi_dphy_timing_table_max_2_5GHz[] = {
+	{ 110, 0x02, 0x7f, 0x16, 0x02, 0x02},
+	{ 150, 0x02, 0x7f, 0x16, 0x03, 0x02},
+	{ 200, 0x02, 0x7f, 0x17, 0x04, 0x02},
+	{ 250, 0x02, 0x7f, 0x17, 0x05, 0x04},
+	{ 300, 0x02, 0x7f, 0x18, 0x06, 0x04},
+	{ 400, 0x03, 0x7e, 0x19, 0x07, 0x04},
+	{ 500, 0x03, 0x7c, 0x1b, 0x07, 0x08},
+	{ 600, 0x03, 0x70, 0x1d, 0x08, 0x10},
+	{ 700, 0x05, 0x40, 0x1e, 0x08, 0x30},
+	{ 800, 0x05, 0x02, 0x1f, 0x09, 0x30},
+	{1000, 0x05, 0x08, 0x20, 0x09, 0x30},
+	{1200, 0x06, 0x03, 0x32, 0x14, 0x0f},
+	{1400, 0x09, 0x03, 0x32, 0x14, 0x0f},
+	{1600, 0x0d, 0x42, 0x36, 0x0e, 0x0f},
+	{1800, 0x0e, 0x47, 0x7a, 0x0e, 0x0f},
+	{2000, 0x11, 0x64, 0x7a, 0x0e, 0x0b},
+	{2200, 0x13, 0x64, 0x7e, 0x15, 0x0b},
+	{2400, 0x13, 0x33, 0x7f, 0x15, 0x6a},
+	{2500, 0x15, 0x54, 0x7f, 0x15, 0x6a},
+};
+
+const struct inno_video_mipi_dphy_info inno_video_mipi_dphy_max_1GHz = {
+	.inno_mipi_dphy_timing_table = inno_mipi_dphy_timing_table_max_1GHz,
+	.num_timings = ARRAY_SIZE(inno_mipi_dphy_timing_table_max_1GHz),
+	.phy_max_rate = MAX_1GHZ,
+};
+
+const struct inno_video_mipi_dphy_info inno_video_mipi_dphy_max_2_5GHz = {
+	.inno_mipi_dphy_timing_table = inno_mipi_dphy_timing_table_max_2_5GHz,
+	.num_timings = ARRAY_SIZE(inno_mipi_dphy_timing_table_max_2_5GHz),
+	.phy_max_rate = MAX_2_5GHZ,
+};
 
 struct mipi_dphy_timing {
 	unsigned int clkmiss;
@@ -199,14 +305,19 @@ struct mipi_dphy_timing {
 };
 
 struct inno_video_phy {
+	struct udevice *dev;
 	enum phy_mode mode;
+	const struct inno_video_mipi_dphy_info *mipi_dphy_info;
 	struct resource phy;
 	struct resource host;
+	int lanes;
 	struct {
 		u8 prediv;
 		u16 fbdiv;
 		unsigned long rate;
 	} pll;
+	u32 lvds_vcom;
+	u32 lvds_vod;
 };
 
 enum {
@@ -271,37 +382,47 @@ static void mipi_dphy_timing_get_default(struct mipi_dphy_timing *timing,
 	timing->wakeup = 1000000000;
 }
 
-static void inno_video_phy_mipi_mode_enable(struct inno_video_phy *inno)
+static const struct inno_video_mipi_dphy_timing *
+inno_mipi_dphy_get_timing(struct inno_video_phy *inno)
 {
-	struct mipi_dphy_timing gotp;
-	const struct {
-		unsigned long rate;
-		u8 hs_prepare;
-		u8 clk_lane_hs_zero;
-		u8 data_lane_hs_zero;
-		u8 hs_trail;
-	} timings[] = {
-		{ 110000000, 0x20, 0x16, 0x02, 0x22},
-		{ 150000000, 0x06, 0x16, 0x03, 0x45},
-		{ 200000000, 0x18, 0x17, 0x04, 0x0b},
-		{ 250000000, 0x05, 0x17, 0x05, 0x16},
-		{ 300000000, 0x51, 0x18, 0x06, 0x2c},
-		{ 400000000, 0x64, 0x19, 0x07, 0x33},
-		{ 500000000, 0x20, 0x1b, 0x07, 0x4e},
-		{ 600000000, 0x6a, 0x1d, 0x08, 0x3a},
-		{ 700000000, 0x3e, 0x1e, 0x08, 0x6a},
-		{ 800000000, 0x21, 0x1f, 0x09, 0x29},
-		{1000000000, 0x09, 0x20, 0x09, 0x27},
-	};
-	u32 t_txbyteclkhs, t_txclkesc, ui;
-	u32 txbyteclkhs, txclkesc, esc_clk_div;
-	u32 hs_exit, clk_post, clk_pre, wakeup, lpx, ta_go, ta_sure, ta_wait;
-	u32 hs_prepare, hs_trail, hs_zero, clk_lane_hs_zero, data_lane_hs_zero;
+	const struct inno_video_mipi_dphy_timing *timings;
+	unsigned int num_timings;
+	unsigned int lane_mbps = inno->pll.rate / USEC_PER_SEC;
 	unsigned int i;
 
-	/* Select MIPI mode */
-	phy_update_bits(inno, REGISTER_PART_LVDS, 0x03,
-			MODE_ENABLE_MASK, MIPI_MODE_ENABLE);
+	timings = inno->mipi_dphy_info->inno_mipi_dphy_timing_table;
+	num_timings = inno->mipi_dphy_info->num_timings;
+
+	for (i = 0; i < num_timings; i++)
+		if (lane_mbps <= timings[i].max_lane_mbps)
+			break;
+
+	if (i == num_timings)
+		--i;
+
+	return &timings[i];
+}
+
+static void inno_mipi_dphy_max_2_5GHz_pll_enable(struct inno_video_phy *inno)
+{
+	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x03,
+			REG_PREDIV_MASK, REG_PREDIV(inno->pll.prediv));
+	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x03,
+			REG_FBDIV_HI_MASK, REG_FBDIV_HI(inno->pll.fbdiv >> 8));
+	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x04,
+			REG_FBDIV_LO_MASK, REG_FBDIV_LO(inno->pll.fbdiv));
+	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x08,
+			PLL_POST_DIV_ENABLE_MASK, PLL_POST_DIV_ENABLE);
+	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x0b,
+			CLOCK_LANE_VOD_RANGE_SET_MASK,
+			CLOCK_LANE_VOD_RANGE_SET(VOD_MAX_RANGE));
+	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x01,
+			REG_LDOPD_MASK | REG_PLLPD_MASK,
+			REG_LDOPD_POWER_ON | REG_PLLPD_POWER_ON);
+}
+
+static void inno_mipi_dphy_max_1GHz_pll_enable(struct inno_video_phy *inno)
+{
 	/* Configure PLL */
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x03,
 			REG_PREDIV_MASK, REG_PREDIV(inno->pll.prediv));
@@ -313,22 +434,36 @@ static void inno_video_phy_mipi_mode_enable(struct inno_video_phy *inno)
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x01,
 			REG_LDOPD_MASK | REG_PLLPD_MASK,
 			REG_LDOPD_POWER_ON | REG_PLLPD_POWER_ON);
+}
+
+static void inno_mipi_dphy_reset(struct inno_video_phy *inno)
+{
 	/* Reset analog */
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x01,
-			REG_SYNCRST_MASK, REG_SYNCRST_RESET);
+			 REG_SYNCRST_MASK, REG_SYNCRST_RESET);
 	udelay(1);
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x01,
-			REG_SYNCRST_MASK, REG_SYNCRST_NORMAL);
+			 REG_SYNCRST_MASK, REG_SYNCRST_NORMAL);
 	/* Reset digital */
 	phy_update_bits(inno, REGISTER_PART_DIGITAL, 0x00,
-			REG_DIG_RSTN_MASK, REG_DIG_RSTN_RESET);
+			 REG_DIG_RSTN_MASK, REG_DIG_RSTN_RESET);
 	udelay(1);
 	phy_update_bits(inno, REGISTER_PART_DIGITAL, 0x00,
-			REG_DIG_RSTN_MASK, REG_DIG_RSTN_NORMAL);
+			 REG_DIG_RSTN_MASK, REG_DIG_RSTN_NORMAL);
+}
+
+static void inno_mipi_dphy_timing_init(struct inno_video_phy *inno)
+{
+	struct mipi_dphy_timing gotp;
+	u32 t_txbyteclkhs, t_txclkesc, ui;
+	u32 txbyteclkhs, txclkesc, esc_clk_div;
+	u32 hs_exit, clk_post, clk_pre, wakeup, lpx, ta_go, ta_sure, ta_wait;
+	u32 hs_prepare, hs_trail, hs_zero, clk_lane_hs_zero, data_lane_hs_zero;
+	const struct inno_video_mipi_dphy_timing *timing;
+	unsigned int i;
 
 	txbyteclkhs = inno->pll.rate / 8;
 	t_txbyteclkhs = div_u64(PSEC_PER_SEC, txbyteclkhs);
-
 	esc_clk_div = DIV_ROUND_UP(txbyteclkhs, 20000000);
 	txclkesc = txbyteclkhs / esc_clk_div;
 	t_txclkesc = div_u64(PSEC_PER_SEC, txclkesc);
@@ -381,17 +516,24 @@ static void inno_video_phy_mipi_mode_enable(struct inno_video_phy *inno)
 	 */
 	ta_wait = DIV_ROUND_UP(gotp.taget, t_txclkesc);
 
-	for (i = 0; i < ARRAY_SIZE(timings); i++)
-		if (inno->pll.rate <= timings[i].rate)
-			break;
+	timing = inno_mipi_dphy_get_timing(inno);
 
-	if (i == ARRAY_SIZE(timings))
-		--i;
+	/*
+	 * The value of counter for HS Tlpx Time
+	 * Tlpx = Tpin_txbyteclkhs * (2 + value)
+	 */
+	if (inno->mipi_dphy_info->phy_max_rate == MAX_1GHZ) {
+		lpx = DIV_ROUND_UP(gotp.lpx, t_txbyteclkhs);
+		if (lpx >= 2)
+			lpx -= 2;
+	} else {
+		lpx = timing->lpx;
+	}
 
-	hs_prepare = timings[i].hs_prepare;
-	hs_trail = timings[i].hs_trail;
-	clk_lane_hs_zero = timings[i].clk_lane_hs_zero;
-	data_lane_hs_zero = timings[i].data_lane_hs_zero;
+	hs_prepare = timing->hs_prepare;
+	hs_trail = timing->hs_trail;
+	clk_lane_hs_zero = timing->clk_lane_hs_zero;
+	data_lane_hs_zero = timing->data_lane_hs_zero;
 	wakeup = 0x3ff;
 
 	for (i = REGISTER_PART_CLOCK_LANE; i <= REGISTER_PART_DATA3_LANE; i++) {
@@ -404,14 +546,29 @@ static void inno_video_phy_mipi_mode_enable(struct inno_video_phy *inno)
 				T_LPX_CNT(lpx));
 		phy_update_bits(inno, i, 0x06, T_HS_PREPARE_CNT_MASK,
 				T_HS_PREPARE_CNT(hs_prepare));
-		phy_update_bits(inno, i, 0x07, T_HS_ZERO_CNT_MASK,
-				T_HS_ZERO_CNT(hs_zero));
+
+		if (inno->mipi_dphy_info->phy_max_rate == MAX_2_5GHZ)
+			phy_update_bits(inno, i, 0x06, T_HS_ZERO_CNT_HI_MASK,
+					T_HS_ZERO_CNT_HI(hs_zero >> 6));
+
+		phy_update_bits(inno, i, 0x07, T_HS_ZERO_CNT_LO_MASK,
+				T_HS_ZERO_CNT_LO(hs_zero));
 		phy_update_bits(inno, i, 0x08, T_HS_TRAIL_CNT_MASK,
 				T_HS_TRAIL_CNT(hs_trail));
-		phy_update_bits(inno, i, 0x09, T_HS_EXIT_CNT_MASK,
-				T_HS_EXIT_CNT(hs_exit));
-		phy_update_bits(inno, i, 0x0a, T_CLK_POST_CNT_MASK,
-				T_CLK_POST_CNT(clk_post));
+
+		if (inno->mipi_dphy_info->phy_max_rate == MAX_2_5GHZ)
+			phy_update_bits(inno, i, 0x11, T_HS_EXIT_CNT_HI_MASK,
+					T_HS_EXIT_CNT_HI(hs_exit >> 5));
+
+		phy_update_bits(inno, i, 0x09, T_HS_EXIT_CNT_LO_MASK,
+				T_HS_EXIT_CNT_LO(hs_exit));
+
+		if (inno->mipi_dphy_info->phy_max_rate == MAX_2_5GHZ)
+			phy_update_bits(inno, i, 0x10, T_CLK_POST_HI_MASK,
+					T_CLK_POST_HI(clk_post >> 4));
+
+		phy_update_bits(inno, i, 0x0a, T_CLK_POST_CNT_LO_MASK,
+				T_CLK_POST_CNT_LO(clk_post));
 		phy_update_bits(inno, i, 0x0e, T_CLK_PRE_CNT_MASK,
 				T_CLK_PRE_CNT(clk_pre));
 		phy_update_bits(inno, i, 0x0c, T_WAKEUP_CNT_HI_MASK,
@@ -425,11 +582,82 @@ static void inno_video_phy_mipi_mode_enable(struct inno_video_phy *inno)
 		phy_update_bits(inno, i, 0x12, T_TA_WAIT_CNT_MASK,
 				T_TA_WAIT_CNT(ta_wait));
 	}
+}
 
-	/* Enable all lanes on analog part */
-	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x00,
-			LANE_EN_MASK, LANE_EN_CK | LANE_EN_3 | LANE_EN_2 |
-			LANE_EN_1 | LANE_EN_0);
+static void inno_mipi_dphy_lane_enable(struct inno_video_phy *inno)
+{
+	u8 val = LANE_EN_CK;
+
+	switch (inno->lanes) {
+	case 1:
+		val |= LANE_EN_0;
+		break;
+	case 2:
+		val |= LANE_EN_1 | LANE_EN_0;
+		break;
+	case 3:
+		val |= LANE_EN_2 | LANE_EN_1 | LANE_EN_0;
+		break;
+	case 4:
+	default:
+		val |= LANE_EN_3 | LANE_EN_2 | LANE_EN_1 | LANE_EN_0;
+		break;
+	}
+
+	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x00, LANE_EN_MASK, val);
+}
+
+static void inno_video_phy_mipi_mode_enable(struct inno_video_phy *inno)
+{
+	struct rockchip_phy *phy =
+		(struct rockchip_phy *)dev_get_driver_data(inno->dev);
+
+	/* Select MIPI mode */
+	phy_update_bits(inno, REGISTER_PART_LVDS, 0x03,
+			MODE_ENABLE_MASK, MIPI_MODE_ENABLE);
+
+	/* set px30 pin_txclkesc_0 invert disable */
+	if (phy->soc_type == PX30_VIDEO_PHY || phy->soc_type == PX30S_VIDEO_PHY)
+		phy_update_bits(inno, REGISTER_PART_DIGITAL, 0x01,
+				INVERT_TXCLKESC_MASK, INVERT_TXCLKESC_DISABLE);
+
+	if (inno->mipi_dphy_info->phy_max_rate == MAX_2_5GHZ)
+		inno_mipi_dphy_max_2_5GHz_pll_enable(inno);
+	else
+		inno_mipi_dphy_max_1GHz_pll_enable(inno);
+
+	inno_mipi_dphy_reset(inno);
+	inno_mipi_dphy_timing_init(inno);
+	inno_mipi_dphy_lane_enable(inno);
+}
+
+static void inno_dsiphy_lvds_voltage_set(struct inno_video_phy *inno)
+{
+	u32 val = 0;
+
+	/* This version of inno phy does not have voltage register, skip it. */
+	if (inno->mipi_dphy_info->phy_max_rate == MAX_1GHZ)
+		return;
+
+	if (inno->lvds_vcom >= 1000)
+		val |= LVDS_VCOM(3);
+	else if (inno->lvds_vcom >= 950)
+		val |= LVDS_VCOM(2);
+	else if (inno->lvds_vcom >= 900)
+		val |= LVDS_VCOM(0);
+	else
+		val |= LVDS_VCOM(1); /* 850mV */
+
+	if (inno->lvds_vod >= 400)
+		val |= LVDS_VOD(3);
+	else if (inno->lvds_vod >= 350)
+		val |= LVDS_VOD(2);
+	else if (inno->lvds_vod >= 300)
+		val |= LVDS_VOD(1);
+	else
+		val |= LVDS_VOD(0); /* 250mV */
+
+	phy_update_bits(inno, REGISTER_PART_LVDS, 0x04, LVDS_VCOM_MASK | LVDS_VOD_MASK, val);
 }
 
 static void inno_video_phy_lvds_mode_enable(struct inno_video_phy *inno)
@@ -444,9 +672,19 @@ static void inno_video_phy_lvds_mode_enable(struct inno_video_phy *inno)
 			SAMPLE_CLOCK_DIRECTION_MASK | LOWFRE_EN_MASK,
 			SAMPLE_CLOCK_DIRECTION_REVERSE |
 			PLL_OUTPUT_FREQUENCY_DIV_BY_1);
+
+	/* Reset LVDS digital logic */
+	phy_update_bits(inno, REGISTER_PART_LVDS, 0x00,
+			LVDS_DIGITAL_INTERNAL_RESET_MASK,
+			LVDS_DIGITAL_INTERNAL_RESET_ENABLE);
+	phy_update_bits(inno, REGISTER_PART_LVDS, 0x00,
+			LVDS_DIGITAL_INTERNAL_RESET_MASK,
+			LVDS_DIGITAL_INTERNAL_RESET_DISABLE);
+	inno_dsiphy_lvds_voltage_set(inno);
 	/* Select LVDS mode */
 	phy_update_bits(inno, REGISTER_PART_LVDS, 0x03,
 			MODE_ENABLE_MASK, LVDS_MODE_ENABLE);
+
 	/* Configure PLL */
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x03,
 			REG_PREDIV_MASK, REG_PREDIV(prediv));
@@ -455,6 +693,7 @@ static void inno_video_phy_lvds_mode_enable(struct inno_video_phy *inno)
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x04,
 			REG_FBDIV_LO_MASK, REG_FBDIV_LO(fbdiv));
 	phy_update_bits(inno, REGISTER_PART_LVDS, 0x08, 0xff, 0xfc);
+
 	/* Enable PLL and Bandgap */
 	phy_update_bits(inno, REGISTER_PART_LVDS, 0x0b,
 			LVDS_PLL_POWER_MASK | LVDS_BANDGAP_POWER_MASK,
@@ -469,13 +708,6 @@ static void inno_video_phy_lvds_mode_enable(struct inno_video_phy *inno)
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x1e,
 			PLL_MODE_SEL_MASK, PLL_MODE_SEL_LVDS_MODE);
 
-	/* Reset LVDS digital logic */
-	phy_update_bits(inno, REGISTER_PART_LVDS, 0x00,
-			LVDS_DIGITAL_INTERNAL_RESET_MASK,
-			LVDS_DIGITAL_INTERNAL_RESET_ENABLE);
-	phy_update_bits(inno, REGISTER_PART_LVDS, 0x00,
-			LVDS_DIGITAL_INTERNAL_RESET_MASK,
-			LVDS_DIGITAL_INTERNAL_RESET_DISABLE);
 	/* Enable LVDS digital logic */
 	phy_update_bits(inno, REGISTER_PART_LVDS, 0x01,
 			LVDS_DIGITAL_INTERNAL_ENABLE_MASK,
@@ -489,9 +721,6 @@ static void inno_video_phy_lvds_mode_enable(struct inno_video_phy *inno)
 
 static void inno_video_phy_ttl_mode_enable(struct inno_video_phy *inno)
 {
-	/* Select TTL mode */
-	phy_update_bits(inno, REGISTER_PART_LVDS, 0x03,
-			MODE_ENABLE_MASK, TTL_MODE_ENABLE);
 	/* Reset digital logic */
 	phy_update_bits(inno, REGISTER_PART_LVDS, 0x00,
 			LVDS_DIGITAL_INTERNAL_RESET_MASK,
@@ -499,6 +728,10 @@ static void inno_video_phy_ttl_mode_enable(struct inno_video_phy *inno)
 	phy_update_bits(inno, REGISTER_PART_LVDS, 0x00,
 			LVDS_DIGITAL_INTERNAL_RESET_MASK,
 			LVDS_DIGITAL_INTERNAL_RESET_DISABLE);
+
+	/* Select TTL mode */
+	phy_update_bits(inno, REGISTER_PART_LVDS, 0x03,
+			MODE_ENABLE_MASK, TTL_MODE_ENABLE);
 	/* Enable digital logic */
 	phy_update_bits(inno, REGISTER_PART_LVDS, 0x01,
 			LVDS_DIGITAL_INTERNAL_ENABLE_MASK,
@@ -523,10 +756,36 @@ static int inno_video_phy_power_on(struct rockchip_phy *phy)
 	phy_update_bits(inno, REGISTER_PART_ANALOG, 0x00,
 			POWER_WORK_MASK, POWER_WORK_ENABLE);
 
+	dbglog("combo_phy power_on: mode=%d", inno->mode);
+
 	switch (inno->mode) {
-	case PHY_MODE_VIDEO_MIPI:
+	case PHY_MODE_VIDEO_MIPI: {
+		u32 st;
+		void *pb = (void *)inno->phy.start;
 		inno_video_phy_mipi_mode_enable(inno);
+		st = readl(inno->host.start + DSI_PHY_STATUS);
+		dbglog("combo_phy power_on: MIPI PHY_STATUS=0x%08x lock=%d lanes=%d",
+		       st, !!(st & PHY_LOCK), inno->lanes);
+		/* analog regs: reg00=lane_en/bandgap, reg01=pll/ldo, reg03=prediv/
+		 * fbdiv_hi, reg04=fbdiv_lo, reg08=post-div, reg1e=pll_mode */
+		dbglog("inno ANA: r00=0x%02x r01=0x%02x r03=0x%02x r04=0x%02x r08=0x%02x r1e=0x%02x",
+		       readl(pb + (PHY_REG(0,0x00) << 2)),
+		       readl(pb + (PHY_REG(0,0x01) << 2)),
+		       readl(pb + (PHY_REG(0,0x03) << 2)),
+		       readl(pb + (PHY_REG(0,0x04) << 2)),
+		       readl(pb + (PHY_REG(0,0x08) << 2)),
+		       readl(pb + (PHY_REG(0,0x1e) << 2)));
+		/* data lane0 (first=3) timing: r05=lpx r06=prep/zero_hi r07=zero_lo
+		 * r08=trail r09=exit r0a=clkpost */
+		dbglog("inno D0: r05=0x%02x r06=0x%02x r07=0x%02x r08=0x%02x r09=0x%02x r0a=0x%02x",
+		       readl(pb + (PHY_REG(3,0x05) << 2)),
+		       readl(pb + (PHY_REG(3,0x06) << 2)),
+		       readl(pb + (PHY_REG(3,0x07) << 2)),
+		       readl(pb + (PHY_REG(3,0x08) << 2)),
+		       readl(pb + (PHY_REG(3,0x09) << 2)),
+		       readl(pb + (PHY_REG(3,0x0a) << 2)));
 		break;
+	}
 	case PHY_MODE_VIDEO_LVDS:
 		inno_video_phy_lvds_mode_enable(inno);
 		break;
@@ -586,9 +845,18 @@ static unsigned long inno_video_phy_pll_round_rate(unsigned long prate,
 	else
 		fout = rate;
 
-	/* 5Mhz < Fref / prediv < 40MHz */
+	/*
+	 * 3MHz < Fref / prediv < 40MHz.
+	 * The lower bound was 5MHz, which caps max_prediv at 2 (fref=12MHz) and
+	 * forces a coarse low-fbdiv solution at low lane rates: e.g. RGB30's
+	 * 243.33 Mbps target rounds to prediv=1/fbdiv=20 => 240MHz (3MHz off),
+	 * and the resulting PLL clock is too poor for the panel to lock (grey).
+	 * The working stock firmware uses prediv=4/fbdiv=81 => exact 243MHz
+	 * (PFD 3MHz). Allowing prediv up to fref/3MHz lets the search find that
+	 * exact-frequency solution.
+	 */
 	min_prediv = DIV_ROUND_UP(fref, 40000000);
-	max_prediv = fref / 5000000;
+	max_prediv = fref / 3000000;
 
 	for (_prediv = min_prediv; _prediv <= max_prediv; _prediv++) {
 		u64 tmp;
@@ -651,6 +919,13 @@ static unsigned long inno_video_phy_set_pll(struct rockchip_phy *phy,
 	inno->pll.fbdiv = fbdiv;
 	inno->pll.rate = fout;
 
+	/* VCO = fin/2/prediv*fbdiv. For a 2.5GHz-capable PLL a low fout may
+	 * leave the VCO below its lockable range -> wrong actual lane rate. */
+	dbglog("inno set_pll: req=%lu fout=%lu prediv=%u fbdiv=%u VCO=%lu max_rate=%d",
+	       rate, fout, prediv, fbdiv,
+	       (unsigned long)((fin / 2 / prediv) * fbdiv),
+	       inno->mipi_dphy_info->phy_max_rate);
+
 	return fout;
 }
 
@@ -672,19 +947,28 @@ static int inno_video_phy_set_mode(struct rockchip_phy *phy,
 	return 0;
 }
 
-static const struct rockchip_phy_funcs inno_video_phy_funcs = {
-	.power_on = inno_video_phy_power_on,
-	.power_off = inno_video_phy_power_off,
-	.set_pll = inno_video_phy_set_pll,
-	.set_mode = inno_video_phy_set_mode,
-};
-
 static int inno_video_phy_probe(struct udevice *dev)
 {
 	struct inno_video_phy *inno = dev_get_priv(dev);
-	struct rockchip_phy *phy =
-		(struct rockchip_phy *)dev_get_driver_data(dev);
+	struct rockchip_phy *tmp_phy;
+	struct rockchip_phy *phy;
 	int ret;
+
+	phy = calloc(1, sizeof(*phy));
+	if (!phy)
+		return -ENOMEM;
+
+	tmp_phy = (struct rockchip_phy *)dev_get_driver_data(dev);
+	dev->driver_data = (ulong)phy;
+	memcpy(phy, tmp_phy, sizeof(*phy));
+
+	inno->dev = dev;
+	inno->mipi_dphy_info = phy->data;
+	/* px30s special-case dropped: not applicable to this SoC */
+
+	inno->lanes = ofnode_read_u32_default(dev->node, "inno,lanes", 4);
+	inno->lvds_vcom = ofnode_read_u32_default(dev->node, "inno,lvds-vcom", 950);
+	inno->lvds_vod = ofnode_read_u32_default(dev->node, "inno,lvds-vod", 350);
 
 	ret = dev_read_resource(dev, 0, &inno->phy);
 	if (ret < 0) {
@@ -703,26 +987,63 @@ static int inno_video_phy_probe(struct udevice *dev)
 	return 0;
 }
 
-static struct rockchip_phy inno_video_phy_driver_data = {
-	 .funcs = &inno_video_phy_funcs,
+static const struct rockchip_phy_funcs inno_video_phy_funcs = {
+	.power_on = inno_video_phy_power_on,
+	.power_off = inno_video_phy_power_off,
+	.set_pll = inno_video_phy_set_pll,
+	.set_mode = inno_video_phy_set_mode,
+};
+
+static struct rockchip_phy px30_inno_video_phy_driver_data = {
+	.soc_type = PX30_VIDEO_PHY,
+	.funcs = &inno_video_phy_funcs,
+	.data = &inno_video_mipi_dphy_max_1GHz,
+};
+
+static struct rockchip_phy px30s_inno_video_phy_driver_data = {
+	.soc_type = PX30S_VIDEO_PHY,
+	.funcs = &inno_video_phy_funcs,
+	.data = &inno_video_mipi_dphy_max_2_5GHz,
+};
+
+static struct rockchip_phy rk3128_inno_video_phy_driver_data = {
+	.soc_type = RK3128_VIDEO_PHY,
+	.funcs = &inno_video_phy_funcs,
+	.data = &inno_video_mipi_dphy_max_1GHz,
+};
+
+static struct rockchip_phy rk3368_inno_video_phy_driver_data = {
+	.soc_type = RK3368_VIDEO_PHY,
+	.funcs = &inno_video_phy_funcs,
+	.data = &inno_video_mipi_dphy_max_1GHz,
+};
+
+static struct rockchip_phy rk3568_inno_video_phy_driver_data = {
+	.soc_type = RK3568_VIDEO_PHY,
+	.funcs = &inno_video_phy_funcs,
+	.data = &inno_video_mipi_dphy_max_2_5GHz,
 };
 
 static const struct udevice_id inno_video_phy_ids[] = {
 	{
 		.compatible = "rockchip,px30-video-phy",
-		.data = (ulong)&inno_video_phy_driver_data,
+		.data = (ulong)&px30_inno_video_phy_driver_data,
+	},
+	{
+		.compatible = "rockchip,px30s-video-phy",
+		.data = (ulong)&px30s_inno_video_phy_driver_data,
 	},
 	{
 		.compatible = "rockchip,rk3128-video-phy",
-		.data = (ulong)&inno_video_phy_driver_data,
+		.data = (ulong)&rk3128_inno_video_phy_driver_data,
 	},
 	{
 		.compatible = "rockchip,rk3368-video-phy",
-		.data = (ulong)&inno_video_phy_driver_data,
+		.data = (ulong)&rk3368_inno_video_phy_driver_data,
 	},
 	{
 		.compatible = "rockchip,rk3568-video-phy",
-		.data = (ulong)&inno_video_phy_driver_data,
+		.data = (ulong)&rk3568_inno_video_phy_driver_data,
 	},
 	{}
 };

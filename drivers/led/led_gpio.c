@@ -113,9 +113,17 @@ static int led_gpio_bind(struct udevice *parent)
 
 		label = ofnode_read_string(node, "label");
 		if (!label) {
+			/*
+			 * Skip label-less LED subnodes instead of aborting the
+			 * whole gpio-leds bind. A board may mix labelled and
+			 * unlabelled LEDs (e.g. miyoo-flip 'work' has no label,
+			 * 'charger' is labelled battery_charging); returning here
+			 * left the labelled charge LED unbound and charge_animation
+			 * could not find it ("Error binding driver 'gpio_led': -22").
+			 */
 			debug("%s: node %s has no label\n", __func__,
 			      ofnode_get_name(node));
-			return -EINVAL;
+			continue;
 		}
 		ret = device_bind_driver_to_node(parent, "gpio_led",
 						 ofnode_get_name(node),

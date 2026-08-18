@@ -963,6 +963,17 @@ static int rk817_bat_dwc_otg_check_dpdm(struct rk817_battery_device *battery)
 static bool rk817_bat_update_get_chrg_online(struct udevice *dev)
 {
 	struct rk817_battery_device *battery = dev_get_priv(dev);
+	int plugin = !!(rk817_bat_read(battery, PMIC_SYS_STS) & PLUG_IN_STS);
+
+	printf("chrg_online: plug_in_sts=%d\n", plugin);
+	/*
+	 * The PMIC PLUG_IN_STS bit is the reliable charger-present signal. The
+	 * usb2-phy BC1.2 (utmi_bvalid) path misses the charger on some boards
+	 * (e.g. Miniloong LP4x, where otg_bvalid reads 0), so trust the PMIC
+	 * first and only fall back to phy-based detection.
+	 */
+	if (plugin)
+		return 1;
 
 	return rk817_bat_dwc_otg_check_dpdm(battery);
 }

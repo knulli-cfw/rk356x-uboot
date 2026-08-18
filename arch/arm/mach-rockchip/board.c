@@ -932,6 +932,16 @@ static int fit_write_trusty_rollback_index(u32 trusty_index)
 
 void board_quiesce_devices(void *images)
 {
+	/*
+	 * Do NOT tear the display down here.  Leaving the VOP/DSI/panel running
+	 * (as the stock bootloader does) lets the BSP kernel do a SEAMLESS
+	 * hand-off: it sees the VOP already active + the rockchip,drm-logo
+	 * reserved framebuffer + the injected rockchip,plane-mask and CONTINUES
+	 * the display instead of re-modesetting.  Calling rockchip_show_bmp(NULL)
+	 * here (standby) forced the kernel into a fresh modeset on video_port1
+	 * that times out waiting for vblank -> blocked in-OS display.
+	 */
+
 	hotkey_run(HK_CMDLINE);
 	hotkey_run(HK_CLI_OS_GO);
 

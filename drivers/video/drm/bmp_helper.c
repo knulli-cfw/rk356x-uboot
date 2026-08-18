@@ -220,12 +220,30 @@ int bmpdecoder(void *bmp_addr, void *pdst, int dst_bpp)
 		if (flip)
 			src += stride * (height - 1);
 
-		for (i = 0; i < height; i++) {
-			memcpy(dst, src, 3 * width);
-			dst += stride;
-			src += stride;
-			if (flip)
-				src -= stride * 2;
+		if (dst_bpp == 32) {
+			int j;
+			for (i = 0; i < height; i++) {
+				for (j = 0; j < width; j++) {
+					/* BMP is BGR; write as BGRA (0xFF alpha) */
+					dst[0] = src[0]; /* B */
+					dst[1] = src[1]; /* G */
+					dst[2] = src[2]; /* R */
+					dst[3] = 0xff;   /* A */
+					dst += 4;
+					src += 3;
+				}
+				src += (stride - width * 3);
+				if (flip)
+					src -= stride * 2;
+			}
+		} else {
+			for (i = 0; i < height; i++) {
+				memcpy(dst, src, 3 * width);
+				dst += stride;
+				src += stride;
+				if (flip)
+					src -= stride * 2;
+			}
 		}
 		break;
 	case 16:

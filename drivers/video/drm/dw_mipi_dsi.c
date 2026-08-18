@@ -18,6 +18,7 @@
 #include <syscon.h>
 #include <asm/arch-rockchip/clock.h>
 #include <linux/iopoll.h>
+#include <dbglog.h>
 
 #include "rockchip_display.h"
 #include "rockchip_crtc.h"
@@ -889,6 +890,7 @@ static void dw_mipi_dsi_video_mode_config(struct dw_mipi_dsi *dsi)
 	if (dsi->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)
 		dsi_update_bits(dsi, DSI_LPCLK_CTRL,
 				AUTO_CLKLANE_CTRL, AUTO_CLKLANE_CTRL);
+
 }
 
 static void dw_mipi_dsi_enable(struct dw_mipi_dsi *dsi)
@@ -1288,6 +1290,9 @@ static int dw_mipi_dsi_connector_prepare(struct display_state *state)
 
 	printf("final DSI-Link bandwidth: %u Mbps x %d\n",
 	       dsi->lane_mbps, dsi->slave ? dsi->lanes * 2 : dsi->lanes);
+	dbglog("dsi_connector_prepare: bw=%u Mbps lanes=%d crtc_id=%d mode_flags=0x%lx format=%d",
+	       dsi->lane_mbps, dsi->lanes, crtc_state->crtc_id,
+	       (unsigned long)dsi->mode_flags, dsi->format);
 
 	dw_mipi_dsi_vop_routing(dsi, crtc_state->crtc_id);
 	dw_mipi_dsi_pre_enable(dsi);
@@ -1309,6 +1314,28 @@ static int dw_mipi_dsi_connector_enable(struct display_state *state)
 	struct dw_mipi_dsi *dsi = dev_get_priv(conn_state->dev);
 
 	dw_mipi_dsi_enable(dsi);
+
+	/* Scanout probe AFTER DSI is in HS video mode: in MIPI video mode the
+	 * VOP only scans once the DSI is streaming. Read VOP1 status directly
+	 * from its fixed base. If int_status changes across ~40ms (>2 frames),
+	 * vp1 is generating vsync and window shadow regs will have latched. */
+	{
+		void __iomem *vop = (void __iomem *)0xfe040000UL;
+		u32 s0, s1, dsp, ymst, htot, vtot, sys_status;
+
+		s0 = readl(vop + 0xB8);       /* VP1_INT_STATUS */
+		dsp = readl(vop + 0xD00);     /* VP1_DSP_CTRL */
+		htot = readl(vop + 0xD48);    /* VP1_DSP_HTOTAL_HS_END (expect 0x06420042) */
+		vtot = readl(vop + 0xD50);    /* VP1_DSP_VTOTAL_VS_END (expect 0x06640004) */
+		sys_status = readl(vop + 0x008); /* SYS_STATUS0 */
+		mdelay(40);
+		s1 = readl(vop + 0xB8);
+		ymst = readl(vop + 0x1814);   /* ESMART0 R0 YRGB_MST (latched) */
+		printf("SCANOUT(post-DSI) vp1: int %08x->%08x dsp_ctrl=%08x YRGB=%08x\n",
+		       s0, s1, dsp, ymst);
+		printf("VP1 regs: htotal=%08x vtotal=%08x sys_status=%08x ver=%08x\n",
+		       htot, vtot, sys_status, readl(vop + 0x004));
+	}
 
 	return 0;
 }
@@ -1643,8 +1670,12 @@ static ssize_t dw_mipi_dsi_host_transfer(struct mipi_dsi_host *host,
 					 const struct mipi_dsi_msg *msg)
 {
 	struct dw_mipi_dsi *dsi = dev_get_priv(host->dev);
+	ssize_t r = dw_mipi_dsi_transfer(dsi, msg);
 
-	return dw_mipi_dsi_transfer(dsi, msg);
+	if (r < 0)
+		dbglog("dsi_transfer: type 0x%02x len %u FAILED r=%d",
+		       msg->type, (unsigned)msg->tx_len, (int)r);
+	return r;
 }
 
 static int dw_mipi_dsi_host_attach(struct mipi_dsi_host *host,

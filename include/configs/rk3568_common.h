@@ -93,7 +93,7 @@
 #define RKIMG_BOOTCOMMAND		\
 	"boot_fit;"			\
 	"boot_android ${devtype} ${devnum};" \
-	"setenv distro_bootpart 3&&run distro_bootcmd;"
+	"run distro_bootcmd;"
 #else
 #define CONFIG_EXTRA_ENV_SETTINGS \
 	ENV_MEM_LAYOUT_SETTINGS \

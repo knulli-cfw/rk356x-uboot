@@ -10,6 +10,8 @@
 #include <android_image.h>
 #include <boot_rkimg.h>
 #include <bmp_layout.h>
+#include <fs.h>
+#include <memalign.h>
 #include <malloc.h>
 #include <asm/io.h>
 #include <asm/unaligned.h>
@@ -496,11 +498,53 @@ finish:
  * 2. Create resource files list(addition: add logo bmps)
  * 3. Add dtb from android v2 dtb pos, override the old one from resource file
  */
+/*
+ * Load the shared /resource.img from the FAT boot partition. The full hwid dtb
+ * set is too big for the small 'resource' GPT partition, so it lives on the
+ * vfat boot partition: new GPT layout = part 3, older Knulli/JELOS = part 1.
+ * Try 3 then 1. Returns 0 if loaded.
+ */
+static int load_resource_from_fat(struct blk_desc *dev_desc)
+{
+	static const int fat_parts[] = { 3, 1 };
+	const char *ifname = blk_get_if_type_name(dev_desc->if_type);
+	char devpart[16];
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(fat_parts); i++) {
+		loff_t file_size = 0, actread = 0;
+		void *rsce_buf;
+
+		snprintf(devpart, sizeof(devpart), "%d:%d",
+			 dev_desc->devnum, fat_parts[i]);
+		if (fs_set_blk_dev(ifname, devpart, FS_TYPE_FAT) ||
+		    fs_size("/resource.img", &file_size) || file_size <= 0)
+			continue;
+
+		rsce_buf = memalign(ARCH_DMA_MINALIGN, file_size);
+		if (!rsce_buf)
+			continue;
+
+		fs_set_blk_dev(ifname, devpart, FS_TYPE_FAT);
+		if (!fs_read("/resource.img", (ulong)rsce_buf, 0,
+			     file_size, &actread) && actread == file_size) {
+			printf("Loaded resource.img from FAT %s (%lld bytes)\n",
+			       devpart, file_size);
+			resource_create_ram_list(dev_desc, rsce_buf);
+			/* not freed: entries reference it */
+			return 0;
+		}
+		free(rsce_buf);
+	}
+
+	return -ENOENT;
+}
+
 static int init_resource_list(void)
 {
 	struct andr_img_hdr *hdr = NULL;
 	struct blk_desc *dev_desc;
-	int rsce_base;
+	int rsce_base = 0;
 
 	dev_desc = rockchip_get_bootdev();
 	if (!dev_desc) {
@@ -508,9 +552,15 @@ static int init_resource_list(void)
 		return -ENODEV;
 	}
 
-	rsce_base = get_resource_base_sector(dev_desc, &hdr);
-	if (rsce_base > 0) {
-		if (resource_create_list(dev_desc, rsce_base))
+	/*
+	 * Prefer the shared /resource.img on the FAT boot partition: it carries
+	 * the full hwid dtb set and is too big for the small 'resource' GPT
+	 * partition (which may hold a stale single dtb). Only fall back to the
+	 * resource partition if no FAT image is present.
+	 */
+	if (load_resource_from_fat(dev_desc)) {
+		rsce_base = get_resource_base_sector(dev_desc, &hdr);
+		if (rsce_base > 0 && resource_create_list(dev_desc, rsce_base))
 			printf("Failed to create resource list\n");
 	}
 
@@ -708,6 +758,10 @@ static int rockchip_read_dtb_by_adc(const char *file_name)
 		strlcpy(adc_v_string, strch + offset_ch + 2, len + 1);
 		dtb_adc = simple_strtoul(adc_v_string, NULL, 10);
 
+		printf("hwid-match[%s]: ch%d dtb=%ld read=%d delta=%ld\n",
+		       file_name, channel, dtb_adc, cached_v[channel],
+		       abs(dtb_adc - cached_v[channel]));
+
 		if (abs(dtb_adc - cached_v[channel]) <= margin) {
 			found = 1;
 			stradc = strstr(p, KEY_WORDS_ADC_CTRL);
@@ -715,9 +769,6 @@ static int rockchip_read_dtb_by_adc(const char *file_name)
 			found = 0;
 			break;
 		}
-
-		debug("   - parse: controller=%s, channel=%d, dtb_adc=%ld, read=%d %s\n",
-		      dev_name, channel, dtb_adc, cached_v[channel], found ? "(Y)" : "");
 	}
 
 	return found ? 0 : -ENOENT;
@@ -878,18 +929,191 @@ static struct resource_file *rockchip_read_hwid_dtb(void)
 }
 #endif
 
+/*
+ * Boot-partition DTB override.
+ *
+ * Some handhelds cannot be told apart by SARADC/GPIO hwid — e.g. their ADC
+ * channels are the analog sticks (no dedicated board-id divider), so the
+ * stick-at-rest values collide with another board within the match margin.
+ * For those, drop a small text file on the FAT boot partition naming the DTB
+ * to use; it is honoured BEFORE hwid auto-detection.
+ *
+ *   File:    /dtb_override.txt  (boot FAT, part 3 then 1 — same as resource.img)
+ *   Content: a DTB name, one per line. The first name that resolves wins;
+ *            blank lines and lines starting with '#' are ignored; leading/
+ *            trailing whitespace is trimmed. Each name may be either:
+ *              (a) a STANDALONE .dtb file sitting on the same FAT partition,
+ *                  e.g.  rk3566-gkd-bubble-uboot.dtb
+ *                  — loaded directly, no resource.img repack needed (this is
+ *                  how new/undetectable devices are added: drop a dtb + name it);
+ *              (b) an entry already packed inside resource.img, e.g.
+ *                  rk-kernel#_saradc_ch1=539#_saradc_ch0=527.dtb
+ *            A standalone file of the same name takes precedence over a packed
+ *            entry.
+ *
+ * If the file is absent, empty, or nothing resolves, we silently fall through
+ * to the normal hwid detection.
+ *
+ * Return: 1 = standalone .dtb loaded straight into fdt_addr (*out_file left NULL);
+ *         0 = resolved to a resource.img entry (*out_file set, caller copies it);
+ *        <0 = no usable override, fall through to hwid.
+ */
+#define DTB_OVERRIDE_FILE	"/dtb_override.txt"
+#define DTB_OVERRIDE_MAXLEN	256
+
+static bool ends_with_dtb(const char *s)
+{
+	int n = strlen(s);
+
+	return n >= 4 && !strcmp(s + n - 4, ".dtb");
+}
+
+/* Load a standalone .dtb file from the given FAT partition into fdt_addr. */
+static int load_dtb_file_from_fat(const char *ifname, const char *devpart,
+				  const char *name, void *fdt_addr)
+{
+	char path[DTB_OVERRIDE_MAXLEN + 2];
+	loff_t dtb_size = 0, actread = 0;
+
+	snprintf(path, sizeof(path), "%s%s",
+		 (name[0] == '/') ? "" : "/", name);
+
+	if (fs_set_blk_dev(ifname, devpart, FS_TYPE_FAT) ||
+	    fs_size(path, &dtb_size) || dtb_size <= 0)
+		return -ENOENT;
+
+	fs_set_blk_dev(ifname, devpart, FS_TYPE_FAT);
+	if (fs_read(path, (ulong)fdt_addr, 0, dtb_size, &actread) ||
+	    actread != dtb_size)
+		return -EIO;
+
+	if (fdt_check_header(fdt_addr))
+		return -EBADF;
+
+	return 0;
+}
+
+static int rockchip_read_dtb_override(void *fdt_addr,
+				      struct resource_file **out_file)
+{
+	static const int fat_parts[] = { 3, 1 };
+	struct blk_desc *dev_desc;
+	const char *ifname;
+	char devpart[16];
+	/* cache-aligned: FAT/MMC reads DMA into this buffer */
+	ALLOC_CACHE_ALIGN_BUFFER(char, buf, DTB_OVERRIDE_MAXLEN + 1);
+	int i;
+
+	*out_file = NULL;
+
+	dev_desc = rockchip_get_bootdev();
+	if (!dev_desc)
+		return -ENODEV;
+	ifname = blk_get_if_type_name(dev_desc->if_type);
+
+	for (i = 0; i < ARRAY_SIZE(fat_parts); i++) {
+		loff_t file_size = 0, actread = 0;
+		char *line, *save = NULL;
+
+		snprintf(devpart, sizeof(devpart), "%d:%d",
+			 dev_desc->devnum, fat_parts[i]);
+		if (fs_set_blk_dev(ifname, devpart, FS_TYPE_FAT) ||
+		    fs_size(DTB_OVERRIDE_FILE, &file_size) || file_size <= 0)
+			continue;
+
+		if (file_size > DTB_OVERRIDE_MAXLEN)
+			file_size = DTB_OVERRIDE_MAXLEN;
+
+		fs_set_blk_dev(ifname, devpart, FS_TYPE_FAT);
+		if (fs_read(DTB_OVERRIDE_FILE, (ulong)buf, 0,
+			    file_size, &actread) || actread <= 0)
+			continue;
+		buf[actread] = '\0';
+		save = buf;
+
+		/* Walk lines: first name that resolves wins. */
+		while ((line = strsep(&save, "\r\n")) != NULL) {
+			struct resource_file *file;
+			char *name = line, *end;
+
+			while (*name == ' ' || *name == '\t')
+				name++;
+			if (*name == '\0' || *name == '#')
+				continue;
+			/* trim trailing whitespace */
+			end = name + strlen(name);
+			while (end > name && (end[-1] == ' ' || end[-1] == '\t'))
+				*--end = '\0';
+
+			/* (a) standalone .dtb file on this FAT partition */
+			if (ends_with_dtb(name) &&
+			    !load_dtb_file_from_fat(ifname, devpart, name,
+						    fdt_addr)) {
+				printf("DTB override[%s]: %s (file)\n",
+				       devpart, name);
+				return 1;
+			}
+
+			/* (b) entry packed in resource.img */
+			file = get_file_info(name);
+			if (file) {
+				printf("DTB override[%s]: %s (resource.img)\n",
+				       devpart, name);
+				*out_file = file;
+				return 0;
+			}
+
+			printf("DTB override: '%s' not found (file or resource.img)\n",
+			       name);
+		}
+
+		/* File was present but nothing resolved: stop, fall to hwid. */
+		return -ENOENT;
+	}
+
+	return -ENOENT;
+}
+
 int rockchip_read_resource_dtb(void *fdt_addr, char **hash, int *hash_size)
 {
 	struct resource_file *file;
 	int ret;
 
+	/* TEMP diagnostic: dump all SARADC channels (find a charge-stable hwid) */
+	{
+		unsigned int v;
+		int ch;
+
+		for (ch = 0; ch < 8; ch++) {
+			if (!adc_channel_single_shot("saradc", ch, &v))
+				printf("hwid-dump: saradc ch%d = %u\n", ch, v);
+		}
+	}
+
+	/*
+	 * Boot-partition file override wins over hwid auto-detection. It can
+	 * either load a standalone .dtb straight into fdt_addr (ret == 1) or
+	 * select a resource.img entry (ret == 0, 'file' set).
+	 */
+	file = NULL;
+	ret = rockchip_read_dtb_override(fdt_addr, &file);
+	if (ret == 1) {
+		/* Standalone .dtb already loaded + header-checked in fdt_addr. */
+		*hash = NULL;
+		*hash_size = 0;
+		goto export_props;
+	}
+
 #ifdef CONFIG_ROCKCHIP_HWID_DTB
-	file = rockchip_read_hwid_dtb();
+	/* Else find dtb by matched hardware id(GPIO/ADC) */
+	if (!file)
+		file = rockchip_read_hwid_dtb();
 	/* If dtbs matched hardware id(GPIO/ADC) not found, try the default */
 	if (!file)
 		file = get_file_info(DTB_FILE);
 #else
-	file = get_file_info(DTB_FILE);
+	if (!file)
+		file = get_file_info(DTB_FILE);
 #endif
 	if (!file)
 		return -ENODEV;
@@ -904,9 +1128,31 @@ int rockchip_read_resource_dtb(void *fdt_addr, char **hash, int *hash_size)
 	*hash = file->hash;
 	*hash_size = file->hash_size;
 	printf("DTB: %s\n", file->name);
-	char * myfdtfile = strtok(file->name, "#");
-	strncat(myfdtfile,".dtb",4);
-	env_set("fdtfile", myfdtfile);
+
+export_props:
+	/*
+	 * Export the kernel dtb name from the loaded dtb's 'uboot,fdtfile'
+	 * property, so extlinux.conf's FDTDIR loads the matching /boot dtb for
+	 * this board. Left unset if the property is absent.
+	 */
+	{
+		const char *fdtfile = fdt_getprop(fdt_addr, 0,
+						  "uboot,fdtfile", NULL);
+		const char *rotate = fdt_getprop(fdt_addr, 0,
+						 "uboot,fbcon-rotate", NULL);
+
+		if (fdtfile) {
+			env_set("fdtfile", fdtfile);
+			printf("fdtfile: %s\n", fdtfile);
+		}
+		/*
+		 * Per-device framebuffer console rotation for the kernel
+		 * cmdline. extlinux.conf uses fbcon=rotate:${fbcon_rotate};
+		 * default 0 when the dtb doesn't specify one.
+		 */
+		env_set("fbcon_rotate", rotate ? rotate : "0");
+		printf("fbcon_rotate: %s\n", rotate ? rotate : "0");
+	}
 
 	return 0;
 }

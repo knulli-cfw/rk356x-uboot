@@ -270,6 +270,8 @@ int rockchip_chg_get_type(void)
 	port_cfg = &rphy->phy_cfg->port_cfgs[USB2PHY_PORT_OTG];
 
 	/* Check USB-Vbus status first */
+	printf("chg_get_type: usb2-phy=%s otg_bvalid=%d\n",
+	       udev->name, property_enabled(base, &port_cfg->utmi_bvalid));
 	if (!property_enabled(base, &port_cfg->utmi_bvalid)) {
 		pr_info("%s: no charger found\n", __func__);
 		return POWER_SUPPLY_TYPE_UNKNOWN;

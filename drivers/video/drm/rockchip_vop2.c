@@ -23,6 +23,7 @@
 #include <dm/read.h>
 #include <fixp-arith.h>
 #include <syscon.h>
+#include <dbglog.h>
 
 #include "rockchip_display.h"
 #include "rockchip_crtc.h"
@@ -1211,9 +1212,24 @@ static void vop2_global_initial(struct vop2 *vop2, struct display_state *state)
 		plane_mask += (active_vp_num - 1) * VOP2_VP_MAX;
 
 		for (i = 0; i < vop2->data->nr_vps; i++) {
-			if (!is_hot_plug_devices(cstate->crtc->vps[i].output_type)) {
+			/*
+			 * Pick the first ENABLED VP as the main display and give it
+			 * plane_mask[0] (the primary window set, with Smart0).
+			 *
+			 * We cannot use is_hot_plug_devices(output_type) here: at
+			 * this point output_type is still 0 (DRM_MODE_CONNECTOR_
+			 * Unknown, set later in rockchip_display.c), so every VP
+			 * looks like a hot-plug device, no VP qualifies as main, and
+			 * it falls back to vp0 -- handing the actually-active VP the
+			 * secondary set (Smart1).  On RK3566 the second-bank windows
+			 * (Cluster1/Esmart1/Smart1) are cut-down "mirror" windows
+			 * whose YRGB_MST does not latch, so that window then scans
+			 * address 0 (noise).  Stock drives the active VP from Smart0.
+			 */
+			if (cstate->crtc->vps[i].enable) {
 				vop2->vp_plane_mask[i] = plane_mask[0]; /* the first store main display plane mask*/
 				main_vp_index = i;
+				break;
 			}
 		}
 
@@ -1252,6 +1268,15 @@ static void vop2_global_initial(struct vop2 *vop2, struct display_state *state)
 	shift = 0;
 	/* layer sel win id */
 	for (i = 0; i < vop2->data->nr_vps; i++) {
+		/*
+		 * Skip disabled VPs so their layers do not consume cascade
+		 * positions.  The win-sel-port and port_mux loops below only
+		 * count enabled VPs; if we let a disabled VP's layers occupy
+		 * the first positions here, the active VP's primary window ends
+		 * up beyond its port_mux tap and never gets composited (black).
+		 */
+		if (!cstate->crtc->vps[i].enable)
+			continue;
 		layer_nr = vop2->vp_plane_mask[i].attached_layers_nr;
 		for (j = 0; j < layer_nr; j++) {
 			layer_phy_id = vop2->vp_plane_mask[i].attached_layers[j];
@@ -1314,10 +1339,37 @@ static int vop2_initial(struct vop2 *vop2, struct display_state *state)
 	ret = clk_set_defaults(cstate->dev);
 	if (ret)
 		debug("%s clk_set_defaults failed %d\n", __func__, ret);
+
+	/* Enable the VOP AXI/AHB bus clocks: the overlay/window datapath
+	 * (framebuffer fetch + compositing) is clocked by aclk_vop. Without
+	 * it the VP can scan timing off dclk but fetches no pixel data. */
+	{
+		struct clk aclk, hclk;
+		if (!clk_get_by_name(cstate->dev, "aclk_vop", &aclk)) {
+			clk_enable(&aclk);
+			dbglog("VOP: aclk_vop rate=%ld", clk_get_rate(&aclk));
+		} else {
+			dbglog("VOP: aclk_vop not found");
+		}
+		if (!clk_get_by_name(cstate->dev, "hclk_vop", &hclk)) {
+			clk_enable(&hclk);
+			dbglog("VOP: hclk_vop rate=%ld", clk_get_rate(&hclk));
+		} else {
+			dbglog("VOP: hclk_vop not found");
+		}
+	}
+
 	snprintf(dclk_name, sizeof(dclk_name), "dclk_vp%d", cstate->crtc_id);
 	ret = clk_get_by_name(cstate->dev, dclk_name, &dclk);
-	if (!ret)
+	if (!ret) {
 		ret = clk_set_rate(&dclk, mode->clock * 1000);
+		if (!IS_ERR_VALUE(ret))
+			clk_enable(&dclk);
+		dbglog("VOP: %s requested=%d actual=%ld",
+		       dclk_name, mode->clock * 1000, clk_get_rate(&dclk));
+	} else {
+		dbglog("VOP: %s clk_get failed ret=%d", dclk_name, ret);
+	}
 	if (IS_ERR_VALUE(ret)) {
 		printf("%s: Failed to set vp%d dclk[%d khz]: ret=%d\n",
 		       __func__, cstate->crtc_id, mode->clock, ret);
@@ -1731,7 +1783,12 @@ static int rockchip_vop2_set_plane(struct display_state *state)
 	dsp_sty = crtc_y;
 	dsp_st = dsp_sty << 16 | (dsp_stx & 0xffff);
 
-	if (mode->flags & DRM_MODE_FLAG_YMIRROR)
+	/*
+	 * Honor the per-logo ymirror flag (set for bottom-up BMPs in
+	 * load_bmp_logo), not just the mode flag.  Without this a bottom-up
+	 * BMP is scanned top-row-first and shows upside-down.
+	 */
+	if ((mode->flags & DRM_MODE_FLAG_YMIRROR) || cstate->ymirror)
 		y_mirror = 1;
 	else
 		y_mirror = 0;
@@ -1767,6 +1824,25 @@ static int rockchip_vop2_set_plane(struct display_state *state)
 			CSC_MODE_SHIFT, csc_mode, false);
 
 	vop2_writel(vop2, RK3568_REG_CFG_DONE, cfg_done);
+
+	{
+		u32 *fb = (u32 *)(ulong)cstate->dma_addr;
+		dbglog("set_plane: vp%d win=%d off=0x%x fmt=%d xvir=%d dma=0x%08x act=0x%08x dsp=0x%08x st=0x%08x",
+		       cstate->crtc_id, primary_plane_id, win_offset,
+		       cstate->format, xvir, cstate->dma_addr, act_info,
+		       dsp_info, dsp_st);
+		dbglog("set_plane RB: MST=0x%08x R0CTRL=0x%08x DSP_INFO=0x%08x ACT=0x%08x VIR=0x%08x LAYER_SEL=0x%08x PORT_SEL=0x%08x",
+		       vop2_readl(vop2, RK3568_ESMART0_REGION0_YRGB_MST + win_offset),
+		       vop2_readl(vop2, RK3568_ESMART0_REGION0_CTRL + win_offset),
+		       vop2_readl(vop2, RK3568_ESMART0_REGION0_DSP_INFO + win_offset),
+		       vop2_readl(vop2, RK3568_ESMART0_REGION0_ACT_INFO + win_offset),
+		       vop2_readl(vop2, RK3568_ESMART0_REGION0_VIR + win_offset),
+		       vop2_readl(vop2, RK3568_OVL_LAYER_SEL),
+		       vop2_readl(vop2, RK3568_OVL_PORT_SEL));
+		dbglog("set_plane FB@0x%08x: %08x %08x %08x %08x | mid %08x %08x",
+		       cstate->dma_addr, fb[0], fb[1], fb[2], fb[3],
+		       fb[xvir * 360 + 360], fb[xvir * 360 + 361]);
+	}
 	return 0;
 }
 
@@ -1778,13 +1854,36 @@ static int rockchip_vop2_prepare(struct display_state *state)
 static int rockchip_vop2_enable(struct display_state *state)
 {
 	struct crtc_state *cstate = &state->crtc_state;
+	struct connector_state *conn_state = &state->conn_state;
+	struct drm_display_mode *mode = &conn_state->mode;
 	struct vop2 *vop2 = cstate->private;
 	u32 vp_offset = (cstate->crtc_id * 0x100);
 	u32 cfg_done = CFG_DONE_EN | BIT(cstate->crtc_id);
+	char dclk_name[9];
+	struct clk dclk;
+	int ret;
 
+	/*
+	 * BSP re-applies the pixel clock here (in atomic_enable), not just at
+	 * init: ensures dclk is at the correct rate at the moment the VP starts
+	 * scanning, regardless of anything that touched it after vop2_initial.
+	 */
+	snprintf(dclk_name, sizeof(dclk_name), "dclk_vp%d", cstate->crtc_id);
+	ret = clk_get_by_name(cstate->dev, dclk_name, &dclk);
+	if (!ret) {
+		clk_set_rate(&dclk, mode->clock * 1000);
+		dbglog("VOP enable: %s req=%d actual=%ld", dclk_name,
+		       mode->clock * 1000, clk_get_rate(&dclk));
+	}
+
+	/*
+	 * BSP order: commit config first, then release standby LAST. Clearing
+	 * standby takes effect immediately and starts scanout with the timing
+	 * already committed by the preceding cfg_done.
+	 */
+	vop2_writel(vop2, RK3568_REG_CFG_DONE, cfg_done);
 	vop2_mask_write(vop2, RK3568_VP0_DSP_CTRL + vp_offset, EN_MASK,
 			STANDBY_EN_SHIFT, 0, false);
-	vop2_writel(vop2, RK3568_REG_CFG_DONE, cfg_done);
 
 	return 0;
 }
@@ -1825,6 +1924,14 @@ static int rockchip_vop2_fixup_dts(struct display_state *state, void *blob)
 		       vp_id, plane_mask,
 		       vop2->vp_plane_mask[vp_id].primary_plane_id);
 
+		/*
+		 * The BSP kernel's vop2_bind() requires rockchip,plane-mask /
+		 * rockchip,primary-plane in each VP node; without them it reports
+		 * "plane mask: 0x0, primary plane phy id: -1" and the modeset
+		 * vblank times out.  Inject U-Boot's assignment so the kernel has
+		 * planes.  (Paired with the VOP CRU soft-reset in
+		 * board_quiesce_devices so the kernel also gets a clean VOP.)
+		 */
 		do_fixup_by_path_u32(blob, path, "rockchip,plane-mask",
 				     plane_mask, 1);
 		do_fixup_by_path_u32(blob, path, "rockchip,primary-plane",

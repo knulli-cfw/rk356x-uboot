@@ -48,19 +48,25 @@ static int pwm_backlight_enable(struct udevice *dev)
 
 	ret = pwm_set_invert(priv->pwm, priv->channel, priv->polarity);
 	if (ret) {
-		dev_err(dev, "Failed to invert PWM\n");
+		printf("BL: pwm_set_invert failed: %d\n", ret);
 		return ret;
 	}
 
 	duty_cycle = priv->period_ns * (priv->default_level - priv->min_level) /
 		(priv->max_level - priv->min_level + 1);
+	printf("BL: period=%u duty=%u level=%u/%u\n",
+	       priv->period_ns, duty_cycle, priv->default_level, priv->max_level);
 	ret = pwm_set_config(priv->pwm, priv->channel, priv->period_ns,
 			     duty_cycle);
-	if (ret)
+	if (ret) {
+		printf("BL: pwm_set_config failed: %d\n", ret);
 		return ret;
+	}
 	ret = pwm_set_enable(priv->pwm, priv->channel, true);
-	if (ret)
+	if (ret) {
+		printf("BL: pwm_set_enable failed: %d\n", ret);
 		return ret;
+	}
 	mdelay(10);
 
 	if (dm_gpio_is_valid(&priv->enable))

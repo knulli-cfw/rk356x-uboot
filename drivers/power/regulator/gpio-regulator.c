@@ -20,6 +20,7 @@ DECLARE_GLOBAL_DATA_PTR;
 
 struct gpio_regulator_platdata {
 	struct gpio_desc gpio; /* GPIO for regulator voltage control */
+	struct gpio_desc enable_gpio; /* GPIO for regulator enable control */
 	int states[GPIO_REGULATOR_MAX_STATES];
 	int voltages[GPIO_REGULATOR_MAX_STATES];
 };
@@ -51,6 +52,34 @@ static int gpio_regulator_ofdata_to_platdata(struct udevice *dev)
 	ret = gpio_request_by_name(dev, "gpios", 0, gpio, GPIOD_IS_OUT);
 	if (ret)
 		debug("regulator gpio - not found! Error: %d", ret);
+
+	/*
+	 * Optional enable GPIO. Linux describes the enable line either as
+	 * "enable-gpios" (current binding) or the legacy "enable-gpio"
+	 * (singular). Polarity comes from the GPIO flags cell (e.g.
+	 * GPIO_ACTIVE_LOW) honoured by dm_gpio_set_value(), mirroring the
+	 * fixed-regulator driver. Without this the regulator core cannot
+	 * enable the rail (e.g. vcc_sd on miniloong/rg-ds), which makes
+	 * mmc_power_init() fail with -ENOSYS once the supply binds.
+	 *
+	 * Request it as GPIOD_IS_OUT_ACTIVE so probing this regulator leaves
+	 * the rail ENABLED. This is critical: vcc_sd is the SD card VCC and
+	 * has neither regulator-boot-on nor always-on, so regulators_enable_
+	 * boot_on() probes it but never enables it. Requesting the pin with a
+	 * default (inactive) output would drive it to the OFF level at probe
+	 * (for the active-low vcc_sd: logical 0 -> physical HIGH -> disabled),
+	 * cutting power to the very SD card we booted from -> "cmd 16 ret -5".
+	 * POR leaves the rail on; keep it on and let set_enable() adjust it.
+	 */
+	ret = gpio_request_by_name(dev, "enable-gpios", 0,
+				   &dev_pdata->enable_gpio,
+				   GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
+	if (ret)
+		ret = gpio_request_by_name(dev, "enable-gpio", 0,
+					   &dev_pdata->enable_gpio,
+					   GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
+	if (ret && ret != -ENOENT)
+		debug("regulator enable gpio - error: %d\n", ret);
 
 	len = dev_read_size(dev, "states");
 	if (len < 0)
@@ -119,9 +148,44 @@ static int gpio_regulator_set_value(struct udevice *dev, int uV)
 	return 0;
 }
 
+static int gpio_regulator_get_enable(struct udevice *dev)
+{
+	struct gpio_regulator_platdata *dev_pdata = dev_get_platdata(dev);
+
+	/* Enable GPIO is optional */
+	if (!dm_gpio_is_valid(&dev_pdata->enable_gpio))
+		return true;
+
+	return dm_gpio_get_value(&dev_pdata->enable_gpio);
+}
+
+static int gpio_regulator_set_enable(struct udevice *dev, bool enable)
+{
+	struct gpio_regulator_platdata *dev_pdata = dev_get_platdata(dev);
+	int ret;
+
+	/* Enable GPIO is optional */
+	if (!dm_gpio_is_valid(&dev_pdata->enable_gpio)) {
+		if (!enable)
+			return -ENOSYS;
+		return 0;
+	}
+
+	ret = dm_gpio_set_value(&dev_pdata->enable_gpio, enable);
+	if (ret) {
+		pr_err("Can't set regulator : %s enable gpio to: %d\n",
+		       dev->name, enable);
+		return ret;
+	}
+
+	return 0;
+}
+
 static const struct dm_regulator_ops gpio_regulator_ops = {
 	.get_value	= gpio_regulator_get_value,
 	.set_value	= gpio_regulator_set_value,
+	.get_enable	= gpio_regulator_get_enable,
+	.set_enable	= gpio_regulator_set_enable,
 };
 
 static const struct udevice_id gpio_regulator_ids[] = {

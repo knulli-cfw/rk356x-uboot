@@ -5,8 +5,10 @@
  */
 
 #include <asm/unaligned.h>
+#include <blk.h>
 #include <boot_rkimg.h>
 #include <config.h>
+#include <fs.h>
 #include <common.h>
 #include <errno.h>
 #include <linux/libfdt.h>
@@ -25,6 +27,7 @@
 #include <asm/arch-rockchip/resource_img.h>
 
 #include "bmp_helper.h"
+#include <dbglog.h>
 #include "rockchip_display.h"
 #include "rockchip_crtc.h"
 #include "rockchip_connector.h"
@@ -35,6 +38,7 @@
 #include <dm/of_access.h>
 #include <dm/ofnode.h>
 #include <asm/io.h>
+#include <asm/gpio.h>
 
 #define DRIVER_VERSION	"v1.0.1"
 
@@ -311,7 +315,15 @@ static unsigned long get_cubic_memory_size(void)
 
 bool can_direct_logo(int bpp)
 {
-	return bpp == 24 || bpp == 32;
+	/*
+	 * Keep 24bpp BMPs as RGB888 (like the stock bootloader) instead of
+	 * expanding to 32bpp ARGB8888.  An ARGB8888 window carries a per-pixel
+	 * alpha channel; with the overlay mixer left at its reset (zero) blend
+	 * config the alpha causes the window to be composited as transparent,
+	 * so only the VP background shows.  RGB888 has no alpha and is treated
+	 * as opaque, so it shows through the default mixer.
+	 */
+	return bpp == 32 || bpp == 24;
 }
 
 static int connector_phy_init(struct display_state *state,
@@ -925,6 +937,12 @@ static int display_enable(struct display_state *state)
 	if (conn_state->bridge)
 		rockchip_bridge_pre_enable(conn_state->bridge);
 
+	printf("display_enable: panel=%p bridge=%p\n",
+	       panel_state->panel, conn_state->bridge);
+	dbglog("display_enable: crtc_id=%d type=%d panel=%p bridge=%p",
+	       crtc_state->crtc_id, conn_state->type, panel_state->panel,
+	       conn_state->bridge);
+
 	if (panel_state->panel)
 		rockchip_panel_prepare(panel_state->panel);
 
@@ -937,10 +955,29 @@ static int display_enable(struct display_state *state)
 	if (conn_state->bridge)
 		rockchip_bridge_enable(conn_state->bridge);
 
-	if (panel_state->panel)
+	if (panel_state->panel) {
+		printf("display_enable: calling panel_enable\n");
 		rockchip_panel_enable(panel_state->panel);
+	}
 
 	state->is_enable = true;
+
+	/* DEBUG: ground-truth dump of VOP2 + DSI host after full enable.
+	 * VOP2 @0xfe040000: VP1_DSP_CTRL bit31=standby. DSI @0xfe060000:
+	 * MODE_CFG bit0 (0=video), INT_ST0/1 latch PHY/LP/ECC/contention errs. */
+	{
+		void *v = (void *)0xfe040000, *d = (void *)0xfe060000;
+		dbglog("VOP2: IF_EN=0x%08x IF_CTRL=0x%08x IF_POL=0x%08x VP0_DSP=0x%08x VP1_DSP=0x%08x VP1_MIPI=0x%08x",
+		       readl(v + 0x028), readl(v + 0x02c), readl(v + 0x030),
+		       readl(v + 0xC00), readl(v + 0xD00), readl(v + 0xD04));
+		dbglog("DSI: PWRUP=0x%08x CLKMGR=0x%08x MODE_CFG=0x%08x VID_MODE=0x%08x PKT_SIZE=0x%08x VACT=0x%08x",
+		       readl(d + 0x04), readl(d + 0x08), readl(d + 0x34),
+		       readl(d + 0x38), readl(d + 0x3c), readl(d + 0x60));
+		dbglog("DSI: PHY_STATUS=0x%08x PHY_RSTZ=0x%08x INT_ST0=0x%08x INT_ST1=0x%08x LPCLK=0x%08x",
+		       readl(d + 0xb0), readl(d + 0xa0), readl(d + 0xbc),
+		       readl(d + 0xc0), readl(d + 0x94));
+
+	}
 
 	return 0;
 }
@@ -996,8 +1033,13 @@ static int display_logo(struct display_state *state)
 	int hdisplay, vdisplay, ret;
 
 	ret = display_init(state);
-	if (!state->is_init || ret)
+	dbglog("display_logo: display_init ret=%d is_init=%d crtc_id=%d type=%d mode=%dx%d",
+	       ret, state->is_init, crtc_state->crtc_id, conn_state->type,
+	       conn_state->mode.hdisplay, conn_state->mode.vdisplay);
+	if (!state->is_init || ret) {
+		printf("display_init failed: is_init=%d ret=%d\n", state->is_init, ret);
 		return -ENODEV;
+	}
 
 	switch (logo->bpp) {
 	case 16:
@@ -1132,6 +1174,77 @@ struct rockchip_logo_cache *find_or_alloc_logo_cache(const char *bmp)
 	return logo_cache;
 }
 
+#ifdef CONFIG_ROCKCHIP_RESOURCE_IMAGE
+/*
+ * Try to read a bmp directly from the boot partition (partition 1, FAT or ext),
+ * so logo/charge images can be updated without repacking resource.img. Mirrors
+ * the /resource.img FAT fallback in init_resource_list(). Searches a few
+ * candidate dirs: "/", "/boot/" (logo splash) and "/battery/", "/boot/battery/"
+ * (charge animation frames). Returns bytes read, or < 0 if not present there
+ * (caller then falls back to the resource.img reader).
+ */
+static int read_bmp_from_boot_part(const char *bmp_name, void *buf,
+				   int offset, int len)
+{
+	static const char * const dirs[] = {
+		"", "boot/", "battery/", "boot/battery/"
+	};
+	/* vfat boot partition: new GPT layout = part 3, older Knulli = part 1 */
+	static const int parts[] = { 3, 1 };
+	struct blk_desc *dev_desc;
+	const char *ifname;
+	char devpart[16];
+	char path[64];
+	loff_t actread;
+	int p, i;
+
+	dev_desc = rockchip_get_bootdev();
+	if (!dev_desc)
+		return -ENODEV;
+
+	ifname = blk_get_if_type_name(dev_desc->if_type);
+
+	for (p = 0; p < ARRAY_SIZE(parts); p++) {
+		snprintf(devpart, sizeof(devpart), "%d:%d",
+			 dev_desc->devnum, parts[p]);
+
+		for (i = 0; i < ARRAY_SIZE(dirs); i++) {
+			snprintf(path, sizeof(path), "/%s%s", dirs[i], bmp_name);
+
+			/* fs_set_blk_dev() must be re-issued before each fs op */
+			if (fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY))
+				break;	/* not mountable, try next partition */
+			actread = 0;
+			if (!fs_read(path, (ulong)buf, offset, len, &actread) &&
+			    actread == len)
+				return (int)actread;
+		}
+	}
+
+	return -ENOENT;
+}
+
+/*
+ * Read a logo bmp, preferring the boot partition over resource.img. The two
+ * phases of a bmp load (512-byte header probe, then full file) both pass
+ * through here; presence on the boot partition is stable across the pair so
+ * both reads resolve to the same source.
+ */
+static int read_logo_bmp_file(const char *bmp_name, void *buf,
+			      int offset, int len)
+{
+	int ret = read_bmp_from_boot_part(bmp_name, buf, offset, len);
+
+	if (ret == len) {
+		if (len == RK_BLK_SIZE)
+			printf("bmp: '%s' from boot partition\n", bmp_name);
+		return ret;
+	}
+
+	return rockchip_read_resource_file(buf, bmp_name, offset, len);
+}
+#endif
+
 /* Note: used only for rkfb kernel driver */
 static int load_kernel_bmp_logo(struct logo_info *logo, const char *bmp_name)
 {
@@ -1147,14 +1260,14 @@ static int load_kernel_bmp_logo(struct logo_info *logo, const char *bmp_name)
 	if (!header)
 		return -ENOMEM;
 
-	len = rockchip_read_resource_file(header, bmp_name, 0, RK_BLK_SIZE);
+	len = read_logo_bmp_file(bmp_name, header, 0, RK_BLK_SIZE);
 	if (len != RK_BLK_SIZE) {
 		free(header);
 		return -EINVAL;
 	}
 	size = get_unaligned_le32(&header->file_size);
 	dst = (void *)(memory_start + MEMORY_POOL_SIZE / 2);
-	len = rockchip_read_resource_file(dst, bmp_name, 0, size);
+	len = read_logo_bmp_file(bmp_name, dst, 0, size);
 	if (len != size) {
 		printf("failed to load bmp %s\n", bmp_name);
 		free(header);
@@ -1192,7 +1305,7 @@ static int load_bmp_logo(struct logo_info *logo, const char *bmp_name)
 	if (!header)
 		return -ENOMEM;
 
-	len = rockchip_read_resource_file(header, bmp_name, 0, RK_BLK_SIZE);
+	len = read_logo_bmp_file(bmp_name, header, 0, RK_BLK_SIZE);
 	if (len != RK_BLK_SIZE) {
 		ret = -EINVAL;
 		goto free_header;
@@ -1218,7 +1331,7 @@ static int load_bmp_logo(struct logo_info *logo, const char *bmp_name)
 		dst = pdst;
 	}
 
-	len = rockchip_read_resource_file(pdst, bmp_name, 0, size);
+	len = read_logo_bmp_file(bmp_name, pdst, 0, size);
 	if (len != size) {
 		printf("failed to load bmp %s\n", bmp_name);
 		ret = -ENOENT;
@@ -1227,10 +1340,11 @@ static int load_bmp_logo(struct logo_info *logo, const char *bmp_name)
 
 	if (!can_direct_logo(logo->bpp)) {
 		int dst_size;
-		/*
-		 * TODO: force use 16bpp if bpp less than 16;
-		 */
-		logo->bpp = (logo->bpp <= 16) ? 16 : logo->bpp;
+		/* Decode 24bpp to 32bpp ARGB8888; 16bpp stays 16bpp */
+		if (logo->bpp >= 24)
+			logo->bpp = 32;
+		else if (logo->bpp <= 16)
+			logo->bpp = 16;
 		dst_size = logo->width * logo->height * logo->bpp >> 3;
 
 		dst = get_display_buffer(dst_size);
@@ -1250,11 +1364,53 @@ static int load_bmp_logo(struct logo_info *logo, const char *bmp_name)
 		logo->offset = 0;
 		logo->ymirror = 0;
 	} else {
-		logo->offset = get_unaligned_le32(&header->data_offset);
-		if (reserved == BMP_PROCESSED_FLAG)
+		int data_offset = get_unaligned_le32(&header->data_offset);
+		int pixel_size = size - data_offset;
+
+		/* Shift pixel data to start of buffer so DMA addr is aligned */
+		memmove(dst, (char *)dst + data_offset, pixel_size);
+		logo->offset = 0;
+
+		if (reserved == BMP_PROCESSED_FLAG) {
+			/* Already top-down; scan normally. */
 			logo->ymirror = 0;
-		else
-			logo->ymirror = 1;
+		} else {
+			/*
+			 * BMP pixel arrays are stored bottom-up.  Rather than
+			 * leave the framebuffer bottom-up and rely on the VOP
+			 * Y-mirror bit, flip the rows here so the buffer is
+			 * stored top-down and scanned normally (ymirror = 0).
+			 * The on-screen image is identical, but the handed-off
+			 * framebuffer is now top-down, so the kernel - which
+			 * reads it top-down - no longer shows the logo (and any
+			 * leftover content) upside down.  Affects every rk3566
+			 * device, single- or dual-screen.
+			 */
+			int stride = ((logo->width * logo->bpp + 31) >> 5) << 2;
+			char *tmprow = malloc(stride);
+
+			if (tmprow) {
+				int i;
+
+				for (i = 0; i < logo->height / 2; i++) {
+					char *top = dst + i * stride;
+					char *bot = dst + (logo->height - 1 - i) *
+							  stride;
+
+					memcpy(tmprow, top, stride);
+					memcpy(top, bot, stride);
+					memcpy(bot, tmprow, stride);
+				}
+				free(tmprow);
+				logo->ymirror = 0;
+			} else {
+				/* No scratch buffer: fall back to HW mirror. */
+				logo->ymirror = 1;
+			}
+		}
+		flush_dcache_range((ulong)dst,
+				   ALIGN((ulong)dst + pixel_size,
+					 CONFIG_SYS_CACHELINE_SIZE));
 	}
 	logo->mem = dst;
 
@@ -1290,6 +1446,7 @@ int rockchip_show_bmp(const char *bmp)
 {
 	struct display_state *s;
 	int ret = 0;
+	bool have_charge_disp = false;
 
 	if (!bmp) {
 		list_for_each_entry(s, &rockchip_display_list, head)
@@ -1297,7 +1454,28 @@ int rockchip_show_bmp(const char *bmp)
 		return -ENOENT;
 	}
 
+	/*
+	 * If any display opts in as THE charge screen (DT bool
+	 * "rockchip,uboot-charge-display" on its /display-subsystem/route
+	 * subnode), show the charge UI on that display only and blank the
+	 * others. This lets a dual-screen board (e.g. Anbernic RG DS) put the
+	 * battery animation on a single panel instead of a half-updated logo on
+	 * both, while the boot logo (rockchip_show_logo) still uses every panel.
+	 * With no opt-in, behaviour is unchanged: draw to all displays.
+	 */
 	list_for_each_entry(s, &rockchip_display_list, head) {
+		if (ofnode_read_bool(s->node, "rockchip,uboot-charge-display")) {
+			have_charge_disp = true;
+			break;
+		}
+	}
+
+	list_for_each_entry(s, &rockchip_display_list, head) {
+		if (have_charge_disp &&
+		    !ofnode_read_bool(s->node, "rockchip,uboot-charge-display")) {
+			display_disable(s);
+			continue;
+		}
 		s->logo.mode = s->charge_logo_mode;
 		if (load_bmp_logo(&s->logo, bmp))
 			continue;
@@ -1307,6 +1485,62 @@ int rockchip_show_bmp(const char *bmp)
 	return ret;
 }
 
+/* Try "<base>_<w>x<h>.bmp" (e.g. logo_720x1280.bmp). 0 on success. */
+static int try_suffixed_logo(struct display_state *s, int w, int h)
+{
+	const char *base = s->ulogo_name;
+	const char *dot = strrchr(base, '.');
+	char suffixed[48];
+
+	if (w <= 0 || h <= 0)
+		return -EINVAL;
+
+	if (dot)
+		snprintf(suffixed, sizeof(suffixed), "%.*s_%dx%d%s",
+			 (int)(dot - base), base, w, h, dot);
+	else
+		snprintf(suffixed, sizeof(suffixed), "%s_%dx%d", base, w, h);
+
+	if (!load_bmp_logo(&s->logo, suffixed)) {
+		printf("logo: using '%s'\n", suffixed);
+		return 0;
+	}
+
+	return -ENOENT;
+}
+
+/*
+ * Load the U-Boot logo for this display, preferring a resolution-suffixed
+ * variant so a shared boot partition can carry per-device splash images. Tries
+ * the mode order "logo_<w>x<h>.bmp" first, then the swapped orientation
+ * "logo_<h>x<w>.bmp" (rotated panels, e.g. RG-DS: a 640x480 mode can use a
+ * pre-rotated 480x640 splash), then falls back to the plain configured name.
+ */
+static int load_uboot_logo(struct display_state *s)
+{
+	int w, h;
+
+	/*
+	 * conn_state.mode is only filled in later by display_init(), which runs
+	 * inside display_logo() *after* this. Pull the panel timing now so the
+	 * resolution suffix is available when we choose the logo filename.
+	 */
+	w = s->conn_state.mode.hdisplay;
+	h = s->conn_state.mode.vdisplay;
+	if ((w <= 0 || h <= 0) && s->panel_state.panel) {
+		display_get_timing(s);
+		w = s->conn_state.mode.hdisplay;
+		h = s->conn_state.mode.vdisplay;
+	}
+
+	if (!try_suffixed_logo(s, w, h))
+		return 0;
+	if (w != h && !try_suffixed_logo(s, h, w))
+		return 0;
+
+	return load_bmp_logo(&s->logo, s->ulogo_name);
+}
+
 int rockchip_show_logo(void)
 {
 	struct display_state *s;
@@ -1314,10 +1548,15 @@ int rockchip_show_logo(void)
 
 	list_for_each_entry(s, &rockchip_display_list, head) {
 		s->logo.mode = s->logo_mode;
-		if (load_bmp_logo(&s->logo, s->ulogo_name))
-			printf("failed to display uboot logo\n");
-		else
+		if (load_uboot_logo(s)) {
+			printf("failed to load uboot logo '%s'\n", s->ulogo_name);
+		} else {
+			printf("logo loaded: bpp=%d %dx%d mode=%d\n",
+			       s->logo.bpp, s->logo.width, s->logo.height,
+			       s->logo.mode);
 			ret = display_logo(s);
+			printf("display_logo ret=%d\n", ret);
+		}
 
 		/* Load kernel bmp in rockchip_display_fixup() later */
 	}
@@ -1502,13 +1741,20 @@ static bool rockchip_get_display_path_status(ofnode endpoint)
 static struct rockchip_phy *rockchip_of_find_phy(struct udevice *dev)
 {
 	struct udevice *phy_dev;
+	struct rockchip_phy *phy;
 	int ret;
 
 	ret = uclass_get_device_by_phandle(UCLASS_PHY, dev, "phys", &phy_dev);
-	if (ret)
+	if (ret) {
+		dbglog("find_phy(%s): uclass_get_device_by_phandle(phys) FAILED ret=%d",
+		       dev_read_name(dev), ret);
 		return NULL;
+	}
 
-	return (struct rockchip_phy *)dev_get_driver_data(phy_dev);
+	phy = (struct rockchip_phy *)dev_get_driver_data(phy_dev);
+	dbglog("find_phy(%s): phy_dev=%s driver_data=%p",
+	       dev_read_name(dev), phy_dev->name, phy);
+	return phy;
 }
 
 #if defined(CONFIG_ROCKCHIP_RK3568)
@@ -1584,7 +1830,52 @@ static int rockchip_display_fixup_dts(void *blob)
 	return 0;
 }
 #endif
-#define __HDMI__
+
+/*
+ * Drive "gpio-leds" children that declare default-state = "on".
+ *
+ * Some panels (e.g. Anbernic RG DS) gate the backlight LED power rail behind
+ * a GPIO modeled as a gpio-leds child ("backlight_x_power", default-state on)
+ * rather than the pwm-backlight node's enable-gpios. Linux turns these on via
+ * the LED subsystem, but in U-Boot nothing probes the kernel-DTB LED nodes, so
+ * the rail stays off and the panel is dark even with the PWM running. Assert
+ * them here. No-op on boards without such nodes.
+ */
+static void rockchip_enable_default_on_leds(void)
+{
+	ofnode root = ofnode_path("/");
+	ofnode parent, child;
+
+	if (!ofnode_valid(root))
+		return;
+
+	/*
+	 * Live-tree traversal (CONFIG_OF_LIVE=y): flat-blob/offset scanning
+	 * does not work here. gpio-leds containers sit at the DT root.
+	 */
+	ofnode_for_each_subnode(parent, root) {
+		const char *compat = ofnode_read_string(parent, "compatible");
+
+		if (!compat || strcmp(compat, "gpio-leds"))
+			continue;
+
+		ofnode_for_each_subnode(child, parent) {
+			const char *st = ofnode_read_string(child,
+							    "default-state");
+			struct gpio_desc desc;
+
+			if (!st || strcmp(st, "on"))
+				continue;
+
+			if (gpio_request_by_name_nodev(child, "gpios", 0, &desc,
+						       GPIOD_IS_OUT |
+						       GPIOD_IS_OUT_ACTIVE))
+				continue;
+			dm_gpio_set_value(&desc, 1);
+		}
+	}
+}
+
 static int rockchip_display_probe(struct udevice *dev)
 {
 	struct video_priv *uc_priv = dev_get_uclass_priv(dev);
@@ -1605,6 +1896,9 @@ static int rockchip_display_probe(struct udevice *dev)
 	struct public_phy_data *data;
 	bool is_ports_node = false;
 
+	printf("DRM: display probe start (reloc=%d)\n",
+	       !!(gd->flags & GD_FLG_RELOC));
+
 #if defined(CONFIG_ROCKCHIP_RK3568)
 	rockchip_display_fixup_dts((void *)blob);
 #endif
@@ -1612,6 +1906,9 @@ static int rockchip_display_probe(struct udevice *dev)
 	/* Before relocation we don't need to do anything */
 	if (!(gd->flags & GD_FLG_RELOC))
 		return 0;
+
+	/* Power on backlight/LED rails gated behind gpio-leds default-state=on */
+	rockchip_enable_default_on_leds();
 
 	data = malloc(sizeof(struct public_phy_data));
 	if (!data) {
@@ -1623,8 +1920,11 @@ static int rockchip_display_probe(struct udevice *dev)
 	init_display_buffer(plat->base);
 
 	route_node = dev_read_subnode(dev, "route");
-	if (!ofnode_valid(route_node))
+	if (!ofnode_valid(route_node)) {
+		printf("DRM: no route node\n");
 		return -ENODEV;
+	}
+	printf("DRM: found route node, scanning subnodes\n");
 	#ifdef __HDMI__
 	int i=0;	
 	#endif
@@ -1833,6 +2133,60 @@ void rockchip_display_fixup(void *blob)
 	const struct device_node *np;
 	const char *path;
 
+	/*
+	 * Handoff opt-out (e.g. Powkiddy RGB30). A board whose kernel
+	 * display-subsystem has NO "memory-region" has deliberately opted out of
+	 * the seamless loader-logo handoff (it deletes that property in its DTS,
+	 * so the kernel's init_loader_memory() bails and the kernel cold-inits the
+	 * panel itself). For such a board, skip the handoff fixup entirely and
+	 * leave U-Boot's display exactly as rendered -- identical to the old
+	 * `if (1) return;` that preceded the seamless-handoff work. The handoff
+	 * devices (rg-ds, rg-arc, x55, ...) keep memory-region and fall through to
+	 * the handoff below.
+	 *
+	 * NOTE: this does NOT by itself make RGB30's kernel display work at boot --
+	 * that panel is NOK at cold boot regardless of what U-Boot does (lights
+	 * only after a suspend/resume; a kernel-side cold-init issue tracked
+	 * separately). This opt-out only keeps RGB30 from wrongly taking the
+	 * handoff in the shared image.
+	 */
+	{
+		int dsoff = fdt_path_offset(blob, "/display-subsystem");
+
+		if (dsoff < 0)
+			dsoff = fdt_node_offset_by_compatible(blob, 0,
+						"rockchip,display-subsystem");
+		if (dsoff >= 0 &&
+		    !fdt_getprop(blob, dsoff, "memory-region", NULL)) {
+			/*
+			 * Restore the pre-handoff behaviour for this board: just
+			 * return without patching routes / reserving drm-logo and
+			 * WITHOUT disabling or power-gating the display. This is
+			 * exactly what the old `if (1) return;` at the top of this
+			 * function did for everyone before the seamless-handoff work
+			 * -- and RGB30's kernel display was working then. Leaving the
+			 * display untouched (as U-Boot rendered it) is what that board
+			 * wants; the handoff devices keep memory-region and fall
+			 * through to the handoff below.
+			 */
+			printf("display: no memory-region -> skip handoff (pre-handoff behaviour)\n");
+			return;
+		}
+	}
+
+	/*
+	 * Seamless loader-logo handoff. Populating the rockchip,drm-logo
+	 * reserved-memory region (below) lets the BSP kernel's
+	 * init_loader_memory()/show_loader_logo() inherit U-Boot's display state
+	 * instead of COLD-INITing the panel, which flashes fine vertical-stripe
+	 * garbage during the VOP2/DSI re-init on the DRM-on devices (rg-ds, rg-arc,
+	 * ...). This block was previously force-skipped (if(1) return) as an RGB30
+	 * WIP workaround; that is obsolete — RGB30 now uses the separate DRM-OFF
+	 * config (rk3566-rgb30.config) where U-Boot never touches the panel, and the
+	 * RGB30 grey was root-caused to the kernel panel binding (st7703 ->
+	 * simple-panel-dsi), not this handoff. So the handoff only runs for the
+	 * DRM-on devices, all of which want it.
+	 */
 	if (fdt_node_offset_by_compatible(blob, 0, "rockchip,drm-logo") >= 0) {
 		list_for_each_entry(s, &rockchip_display_list, head)
 			load_bmp_logo(&s->logo, s->klogo_name);
@@ -1840,9 +2194,20 @@ void rockchip_display_fixup(void *blob)
 		if (!get_display_size())
 			return;
 
+		/*
+		 * The kernel's init_loader_memory() requires the drm-logo
+		 * reserved region to be PAGE_SIZE (0x1000) aligned in BOTH base
+		 * and size, else it errors ("should be aligned as:0x1000") and
+		 * frees the region -> cold-init (stripe flash). memory_start is
+		 * already page-aligned but get_display_size() ends on the raw
+		 * (unaligned) BMP size, so round it up. (The VOP read-ahead one
+		 * page past the region is handled kernel-side in
+		 * init_loader_memory(), which maps ALIGN(size)+pg_size.)
+		 */
 		offset = fdt_update_reserved_memory(blob, "rockchip,drm-logo",
 						    (u64)memory_start,
-						    (u64)get_display_size());
+						    (u64)roundup(get_display_size(),
+								 PAGE_SIZE));
 		if (offset < 0)
 			printf("failed to reserve drm-loader-logo memory\n");
 
@@ -1938,6 +2303,8 @@ int rockchip_display_bind(struct udevice *dev)
 	struct video_uc_platdata *plat = dev_get_uclass_platdata(dev);
 
 	plat->size = DRM_ROCKCHIP_FB_SIZE + MEMORY_POOL_SIZE;
+	printf("DRM: bind (reloc=%d, base=%lx)\n",
+	       !!(gd->flags & GD_FLG_RELOC), plat->base);
 
 	return 0;
 }

@@ -16,6 +16,7 @@
 #include <dm/read.h>
 #include <dm/uclass.h>
 #include <dm/uclass-id.h>
+#include <dbglog.h>
 
 #include "rockchip_phy.h"
 
@@ -615,6 +616,29 @@ static int inno_mipi_dphy_power_on(struct rockchip_phy *phy)
 	inno_mipi_dphy_timing_init(inno);
 	udelay(1);
 
+	dbglog("inno_mipi ANALOG: 00=%02x 04=%02x 08=%02x 0c=%02x 10=%02x 14=%02x 18=%02x 1c=%02x 20=%02x 24=%02x 28=%02x 2c=%02x 30=%02x 34=%02x 38=%02x 3c=%02x",
+	       inno_read(inno, 0x00), inno_read(inno, 0x04),
+	       inno_read(inno, 0x08), inno_read(inno, 0x0c),
+	       inno_read(inno, 0x10), inno_read(inno, 0x14),
+	       inno_read(inno, 0x18), inno_read(inno, 0x1c),
+	       inno_read(inno, 0x20), inno_read(inno, 0x24),
+	       inno_read(inno, 0x28), inno_read(inno, 0x2c),
+	       inno_read(inno, 0x30), inno_read(inno, 0x34),
+	       inno_read(inno, 0x38), inno_read(inno, 0x3c));
+	dbglog("inno_mipi power_on: lanes=%d mbps=%d D0[lpx=%02x prep=%02x zero=%02x trail=%02x post=%02x] CK[lpx=%02x prep=%02x zero=%02x] PWR=%08x PLL0=%08x PLL1=%08x",
+	       inno->lanes, inno->lane_mbps,
+	       inno_read(inno, INNO_DATA_LANE_0_REG_BASE + T_LPX_OFFSET),
+	       inno_read(inno, INNO_DATA_LANE_0_REG_BASE + T_HS_PREPARE_OFFSET),
+	       inno_read(inno, INNO_DATA_LANE_0_REG_BASE + T_HS_ZERO_OFFSET),
+	       inno_read(inno, INNO_DATA_LANE_0_REG_BASE + T_HS_TRAIL_OFFSET),
+	       inno_read(inno, INNO_DATA_LANE_0_REG_BASE + T_CLK_POST_OFFSET),
+	       inno_read(inno, INNO_CLOCK_LANE_REG_BASE + T_LPX_OFFSET),
+	       inno_read(inno, INNO_CLOCK_LANE_REG_BASE + T_HS_PREPARE_OFFSET),
+	       inno_read(inno, INNO_CLOCK_LANE_REG_BASE + T_HS_ZERO_OFFSET),
+	       inno_read(inno, INNO_PHY_POWER_CTRL),
+	       inno_read(inno, INNO_PHY_PLL_CTRL_0),
+	       inno_read(inno, INNO_PHY_PLL_CTRL_1));
+
 	return 0;
 }
 
@@ -667,6 +691,9 @@ static unsigned long inno_mipi_dphy_set_pll(struct rockchip_phy *phy,
 	}
 
 	inno->lane_mbps = fout / USEC_PER_SEC;
+
+	dbglog("inno_mipi set_pll: req=%lu fout=%lu prediv=%u fbdiv=%u mbps=%u soc=%d",
+	       rate, fout, prediv, fbdiv, inno->lane_mbps, phy->soc_type);
 
 	return fout;
 }

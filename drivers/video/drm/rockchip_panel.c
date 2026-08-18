@@ -13,12 +13,14 @@
 #include <video.h>
 #include <backlight.h>
 #include <asm/gpio.h>
+#include <asm/io.h>
 #include <dm/device.h>
 #include <dm/read.h>
 #include <dm/uclass.h>
 #include <dm/uclass-id.h>
 #include <linux/media-bus-format.h>
 #include <power/regulator.h>
+#include <dbglog.h>
 
 #include "rockchip_display.h"
 #include "rockchip_crtc.h"
@@ -65,6 +67,7 @@ struct rockchip_panel_priv {
 	struct udevice *power_supply;
 	struct udevice *backlight;
 	struct gpio_desc enable_gpio;
+	struct gpio_desc enable1_gpio;
 	struct gpio_desc reset_gpio;
 
 	int cmd_type;
@@ -244,6 +247,8 @@ static int rockchip_panel_send_dsi_cmds(struct mipi_dsi_device *dsi,
 
 		if (ret < 0) {
 			printf("failed to write cmd%d: %d\n", i, ret);
+			dbglog("send_dsi_cmds: cmd %d type 0x%02x FAILED ret=%d",
+			       i, header->data_type, ret);
 			return ret;
 		}
 
@@ -261,14 +266,23 @@ static void panel_simple_prepare(struct rockchip_panel *panel)
 	struct mipi_dsi_device *dsi = dev_get_parent_platdata(panel->dev);
 	int ret;
 
-	if (priv->prepared)
+	dbglog("panel_prepare: prepared=%d power_supply=%p on_cmds=%p cmd_type=%d reset_valid=%d",
+	       priv->prepared, priv->power_supply, plat->on_cmds, priv->cmd_type,
+	       dm_gpio_is_valid(&priv->reset_gpio));
+
+	if (priv->prepared) {
+		dbglog("panel_prepare: SKIPPED (already prepared by loader?)");
 		return;
+	}
 
 	if (priv->power_supply)
 		regulator_set_enable(priv->power_supply, !plat->power_invert);
 
 	if (dm_gpio_is_valid(&priv->enable_gpio))
 		dm_gpio_set_value(&priv->enable_gpio, 1);
+
+	if (dm_gpio_is_valid(&priv->enable1_gpio))
+		dm_gpio_set_value(&priv->enable1_gpio, 1);
 
 	if (plat->delay.prepare)
 		mdelay(plat->delay.prepare);
@@ -281,6 +295,15 @@ static void panel_simple_prepare(struct rockchip_panel *panel)
 
 	if (dm_gpio_is_valid(&priv->reset_gpio))
 		dm_gpio_set_value(&priv->reset_gpio, 0);
+
+	/* gpio4 PA0 reset readback (base 0xfe770000, DR_L bit0, EXT_PORT 0x70) */
+	{
+		u32 g4drl = readl((void *)0xfe770000);
+		u32 g4ddrl = readl((void *)0xfe770008);
+		u32 g4ext = readl((void *)0xfe770070);
+		dbglog("panel_prepare: reset deasserted PA0 dr=%d ddr=%d ext=%d",
+		       !!(g4drl & 1), !!(g4ddrl & 1), !!(g4ext & 1));
+	}
 
 	if (plat->delay.init)
 		mdelay(plat->delay.init);
@@ -296,6 +319,18 @@ static void panel_simple_prepare(struct rockchip_panel *panel)
 			ret = rockchip_panel_send_dsi_cmds(dsi, plat->on_cmds);
 		if (ret)
 			printf("failed to send on cmds: %d\n", ret);
+		dbglog("panel_prepare: sent on_cmds ret=%d (cnt=%d)", ret,
+		       plat->on_cmds ? plat->on_cmds->cmd_cnt : -1);
+
+		/*
+		 * NOTE: do NOT issue DCS reads here. This panel does not respond
+		 * to reads; each read does a BTA the panel never answers, which
+		 * leaves the DSI D-PHY parked in RX direction (PHY_STATUS bit1=1,
+		 * data lanes in stop) so it can never transmit video again -> grey
+		 * screen. A prior debug read block here was the cause.
+		 */
+	} else {
+		dbglog("panel_prepare: NO on_cmds to send");
 	}
 
 	priv->prepared = true;
@@ -330,6 +365,9 @@ static void panel_simple_unprepare(struct rockchip_panel *panel)
 	if (dm_gpio_is_valid(&priv->enable_gpio))
 		dm_gpio_set_value(&priv->enable_gpio, 0);
 
+	if (dm_gpio_is_valid(&priv->enable1_gpio))
+		dm_gpio_set_value(&priv->enable1_gpio, 0);
+
 	if (priv->power_supply)
 		regulator_set_enable(priv->power_supply, plat->power_invert);
 
@@ -344,14 +382,19 @@ static void panel_simple_enable(struct rockchip_panel *panel)
 	struct rockchip_panel_plat *plat = dev_get_platdata(panel->dev);
 	struct rockchip_panel_priv *priv = dev_get_priv(panel->dev);
 
+	printf("panel_enable: enabled=%d backlight=%p delay=%d\n",
+	       priv->enabled, priv->backlight, plat->delay.enable);
+
 	if (priv->enabled)
 		return;
 
 	if (plat->delay.enable)
 		mdelay(plat->delay.enable);
 
-	if (priv->backlight)
+	if (priv->backlight) {
+		printf("panel_enable: calling backlight_enable\n");
 		backlight_enable(priv->backlight);
+	}
 
 	priv->enabled = true;
 }
@@ -458,6 +501,19 @@ static int rockchip_panel_probe(struct udevice *dev)
 				   &priv->enable_gpio, GPIOD_IS_OUT);
 	if (ret && ret != -ENOENT) {
 		printf("%s: Cannot get enable GPIO: %d\n", __func__, ret);
+		return ret;
+	}
+
+	/*
+	 * Some panels (e.g. Anbernic RG DS dual MIPI) have a second
+	 * enable line (enable1-gpios). The kernel's panel-simple driver
+	 * drives both; if U-Boot drives only the first the panel stays
+	 * dark, so honour enable1-gpios too.
+	 */
+	ret = gpio_request_by_name(dev, "enable1-gpios", 0,
+				   &priv->enable1_gpio, GPIOD_IS_OUT);
+	if (ret && ret != -ENOENT) {
+		printf("%s: Cannot get enable1 GPIO: %d\n", __func__, ret);
 		return ret;
 	}
 
